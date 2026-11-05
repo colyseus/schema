@@ -855,8 +855,7 @@ export class ArraySchema<V = any> implements Array<V>, Collection<number, V>, IR
                 changeTree.indexedOperation(addIndex, op);
 
                 // the slot is live again — the staged snapshot must carry the
-                // new value, or `$getByIndex` falls back to `items[addIndex]`
-                // and resolves an unrelated element once tmp/items diverge.
+                // new value, or `$getByIndex` resolves the element it replaced.
                 tmpItems[addIndex] = insertItems[i];
                 deletedIndexes[addIndex] = false;
 
@@ -1205,9 +1204,7 @@ export class ArraySchema<V = any> implements Array<V>, Collection<number, V>, IR
         const self = this[$proxyTarget] ?? this; // called via Proxy — one trap here beats one per field read
         return (isEncodeAll)
             ? self.items[index]
-            : self.deletedIndexes[index]
-                ? self.items[index]
-                : self.tmpItems[index] || self.items[index];
+            : self.tmpItems[index] || self.items[index];
     }
 
     [$deleteByIndex](index: number): void {

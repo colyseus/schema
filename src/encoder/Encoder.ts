@@ -630,8 +630,8 @@ export class Encoder<T extends Schema = any> {
                     // SAME PATCH view.add + state-removal: the element is
                     // leaving the array (recorder DELETE at its slot), so the
                     // binding is moot — and `$getByIndex` on a staged hole
-                    // reads a DIFFERENT element (compacted `items`), which
-                    // would ship a mismatched value payload. Cancel the
+                    // still resolves the removed element (`tmpItems`), which
+                    // would ship it as an ADD. Cancel the
                     // binding AND the child's own pending entry (its refId
                     // was never introduced to this client). Topological
                     // drain order guarantees the child entry hasn't been
