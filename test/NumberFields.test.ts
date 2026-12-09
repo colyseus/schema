@@ -534,6 +534,32 @@ describe("Number fields", () => {
         const Body = schema(fields, "Body12");
         const World = schema({ bodies: t.map(Body) }, "World12");
 
+        it("arrive the same with and without a listener, a first 0 included", () => {
+            const state = new State();
+            for (let i = 0; i < 6; i++) state.vecs.set(`v${i}`, new Vec().assign({ label: `v${i}` }));
+            const encoder = new Encoder(state);
+            const quiet = new Decoder(new State());
+            const heard = new Decoder(new State());
+            const changes: any[] = [];
+            heard.triggerChanges = (all) => all.forEach((c) => changes.push([c.field, c.value, c.previousValue]));
+            tick(encoder, quiet, heard);
+            changes.length = 0;
+
+            state.vecs.forEach((vec) => { vec.x = 0; vec.y = 1.5; });
+            assert.deepStrictEqual(countRuns(tick(encoder, quiet, heard)), { runs: 1, chunks: 1 });
+            assert.deepStrictEqual(quiet.state.toJSON(), state.toJSON());
+            assert.deepStrictEqual(heard.state.toJSON(), state.toJSON());
+            assert.strictEqual(changes.length, 12);
+            assert.deepStrictEqual(changes[0], ["x", 0, undefined]);
+
+            // (one field of the two: the other keeps its value and its presence)
+            state.vecs.forEach((vec) => { vec.x += 0.25; });
+            tick(encoder, quiet, heard);
+            assert.deepStrictEqual(quiet.state.toJSON(), state.toJSON());
+            assert.strictEqual(changes.length, 18);
+            assert.deepStrictEqual(changes[12], ["x", 0.25, 0]);
+        });
+
         it("cover a class with more than 8 fields", () => {
             const state: any = new World();
             const decoded: any = new World();

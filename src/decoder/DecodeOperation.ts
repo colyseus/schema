@@ -286,7 +286,8 @@ function decodeBody(d: Decoder, value: any, bytes: Uint8Array, it: Iterator): vo
  * A number slot behind the library's accessor (`ACCESS_NUMBER`, tested by
  * the caller): stored in the instance's `$values`, with its presence bit on
  * the tree. A field that held no value reports `previousValue: undefined`,
- * so the first `0` it receives is still a change.
+ * so the first `0` it receives is still a change. (`decodeRun` does the
+ * store itself for a run of numbers nobody listens to: keep the two in step.)
  */
 function decodeNumberSlot(
     bytes: Uint8Array, it: Iterator, ref: any, refId: number,
@@ -424,6 +425,13 @@ export function decodeRun(d: Decoder, bytes: Uint8Array, it: Iterator, end: numb
     const $root = d.root;
     const batch = d.batch;
     const gated = d.gated;
+    // every field of the run a number its instances keep in `$values`: the usual run (positions, timers)
+    const numbersOnly = (mask & ~info.numLow) === 0;
+    const readers = info.readers;
+    // (a field of the run this class cannot read: before any member is touched)
+    for (let m = mask; m !== 0; m &= m - 1) {
+        if (readers[31 - Math.clz32(m & -m)] === undefined) throw new ChunkMismatch();
+    }
     let id = refId;
     for (let k = 0; k <= extra; k++) {
         if (k > 0) {
@@ -439,22 +447,29 @@ export function decodeRun(d: Decoder, bytes: Uint8Array, it: Iterator, end: numb
                 const bit = m & -m;
                 const index = 31 - Math.clz32(bit);
                 m ^= bit;
-                const reader = info.readers[index];
-                if (reader === undefined) throw new ChunkMismatch();
-                reader(bytes, it);
+                readers[index]!(bytes, it);
             }
             continue;
         }
         d.currentRefId = id;
         const tree: any = treeOfDecoded(ref);
         if (tree.decodeInfo === undefined) refInfoOf(ref); // relay guard (the class's info is `info`)
-        const slots = tree.slots;
         const changes = gated ? d.changesFor(id, tree.decodeGen) : batch;
+        if (numbersOnly && changes === null) {
+            // nobody listening: the values, then their presence bits at once
+            const values: number[] = tree.values;
+            for (; m !== 0; m &= m - 1) {
+                const index = 31 - Math.clz32(m & -m);
+                values[index] = readers[index]!(bytes, it);
+            }
+            tree.hasLow |= mask;
+            continue;
+        }
+        const slots = tree.slots;
         while (m !== 0) {
             const bit = m & -m;
             const index = 31 - Math.clz32(bit);
             m ^= bit;
-            if (info.readers[index] === undefined) throw new ChunkMismatch();
             const access = info.access[index];
             if (access === ACCESS_NUMBER) decodeNumberSlot(bytes, it, ref, id, info, tree, index, OPERATION.ADD, changes);
             else if (access === ACCESS_DIRECT) decodeDirectSlot(bytes, it, ref, id, info, slots, index, OPERATION.ADD, changes);

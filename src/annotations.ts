@@ -464,10 +464,33 @@ function makeNumberSetter(fieldIndex: number, bit: number) {
 }
 
 /**
- * {@link makeNumberSetter} without its shortcuts, for the number fields rare
- * enough not to earn them: field indexes 32–63 (the high halves of the
- * masks), and `t.quantized()` fields, which `snap` first rounds to the
- * wire-exact value (see {@link makeQuantizedSetter}).
+ * {@link makeNumberSetter} for a `t.quantized()` field (index < 32): the
+ * value is first rounded to the wire-exact one (see
+ * {@link makeQuantizedSetter}). A function of its own, so the plain number
+ * setter stays as small as it is.
+ */
+function makeQuantizedNumberSetter(fieldIndex: number, bit: number, snap: QuantizeDescriptor) {
+    return function (this: Schema, value: any) {
+        const tree = treeOf(this);
+        if (typeof value !== "number") { clearNumber(tree, fieldIndex, value); return; }
+        value = dequantize(snap, quantize(snap, value));
+        const values = tree.values!;
+        if (value === values[fieldIndex] && (tree.hasLow & bit) !== 0) return;
+        values[fieldIndex] = value;
+        tree.hasLow |= bit;
+        const slow = tree.flags & SLOW_CHANGE;
+        if (slow !== 0) {
+            if (slow !== NEEDS_ENQUEUE) { tree.change(fieldIndex); return; }
+            tree.enqueue();
+        }
+        tree.dirtyLow |= bit;
+    };
+}
+
+/**
+ * The number setters without their shortcuts, for field indexes 32–63 (the
+ * high halves of the masks): rare enough not to earn them. `snap`: a
+ * `t.quantized()` field's descriptor.
  */
 function makeGeneralNumberSetter(fieldIndex: number, snap: QuantizeDescriptor | undefined) {
     return function (this: Schema, value: any) {
@@ -615,7 +638,7 @@ function makeCollectionSetter(
  * value, so a sub-step jitter that quantizes to the same integer emits no delta.
  */
 function makeQuantizedSetter(fieldName: string, fieldIndex: number, desc: QuantizeDescriptor) {
-    // (an `.optional()` one, kept in `$slots`: the others take `makeGeneralNumberSetter`)
+    // (an `.optional()` one, kept in `$slots`: the others take a number setter)
     return function (this: Schema, value: any) {
         const tree = treeOf(this);
         const slots = tree.slots!;
@@ -657,8 +680,9 @@ export function getPropertyDescriptor(
             : (fieldIndex < 32) ? makeNumberSetter(fieldIndex, 1 << fieldIndex)
             : makeGeneralNumberSetter(fieldIndex, undefined);
     } else if (isQuantizedType(type)) {
-        setter = numberField ? makeGeneralNumberSetter(fieldIndex, type.quantized)
-            : makeQuantizedSetter(fieldName, fieldIndex, type.quantized);
+        setter = !numberField ? makeQuantizedSetter(fieldName, fieldIndex, type.quantized)
+            : (fieldIndex < 32) ? makeQuantizedNumberSetter(fieldIndex, 1 << fieldIndex, type.quantized)
+            : makeGeneralNumberSetter(fieldIndex, type.quantized);
     } else {
         setter = makeSchemaRefSetter(fieldName, fieldIndex, type as typeof Schema);
     }
