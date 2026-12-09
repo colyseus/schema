@@ -19,6 +19,7 @@ import { forEachLiveWithCtx as _forEachLiveWithCtx } from "./changeTree/liveIter
 import { forEachChildWithCtx as _forEachChildWithCtx } from "./changeTree/treeAttachment.js";
 import { drainFilterRefresh } from "./changeTree/inheritedFlags.js";
 import { streamHasBroadcastBacklog, streamHasViewBacklog } from "./streaming.js";
+import { assertNoShadowedAccessor } from "../encoding/assert.js";
 
 /**
  * Reusable context passed to the recorder's forEachWithCtx to iterate changes
@@ -313,6 +314,7 @@ export class Encoder<T extends Schema = any> {
 
     protected setState(state: T) {
         this.state = state;
+        assertNoShadowedAccessor(state); // before attaching, so a retry throws again
         this.state[$changes].setRoot(this.root);
     }
 

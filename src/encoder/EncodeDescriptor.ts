@@ -89,6 +89,9 @@ export interface EncodeDescriptor {
      * `_sharesEligible` in inheritedFlags.ts). Undefined when there are none.
      */
     viewInheritFields: number[] | undefined;
+
+    /** The only mutable field: `Root.add` sets it once an instance of the class was checked for fields shadowing their accessors. */
+    accessorsChecked: boolean;
 }
 
 /**
@@ -202,6 +205,7 @@ export function getEncodeDescriptor(ref: any): EncodeDescriptor {
         tags: arrays.tags,
         encoders: arrays.encoders,
         viewInheritFields: viewInheritFields(metadata),
+        accessorsChecked: !isSchema, // collections have no accessors
     };
     Object.defineProperty(ctor, $encodeDescriptor, {
         value: desc,

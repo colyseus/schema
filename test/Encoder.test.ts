@@ -37,6 +37,54 @@ describe("Encoder", () => {
         decodedState.decode(state.encode());
     });
 
+    // what `useDefineForClassFields: true` emits for a class field
+    const defineField = <T extends object>(ref: T, field: string, value: unknown) =>
+        Object.defineProperty(ref, field, { value, writable: true, enumerable: true, configurable: true });
+
+    it("should throw a clear error when a root field is an own property (useDefineForClassFields)", () => {
+        class Item extends Schema {
+            @type("string") name: string;
+        }
+        class GameState extends Schema {
+            @type({ map: Item }) items = new MapSchema<Item>();
+        }
+
+        const state = defineField(new GameState(), "items", new MapSchema<Item>());
+
+        const expected = /GameState\.items is an own property.*"useDefineForClassFields": false/;
+        assert.throws(() => new Encoder(state), expected);
+        assert.throws(() => new Encoder(state), expected, "a retry must not slip through");
+
+        assert.doesNotThrow(() => new Encoder(new GameState()));
+    });
+
+    it("should warn once per class when an attached child's field is an own property", () => {
+        class Inventory extends Schema {
+            @type("number") gold: number;
+        }
+        class Hero extends Schema {
+            @type({ map: Inventory }) stash = new MapSchema<Inventory>();
+        }
+        const shadowed = () => defineField(new Inventory(), "gold", 1);
+
+        const hero = new Hero();
+        new Encoder(hero);
+
+        const warnings: string[] = [];
+        const warn = console.warn;
+        console.warn = (message: string) => { warnings.push(message); };
+        try {
+            hero.stash.set("a", shadowed());
+            hero.stash.set("b", shadowed());
+        } finally {
+            console.warn = warn;
+        }
+
+        assert.strictEqual(warnings.length, 1);
+        assert.match(warnings[0], /Inventory\.gold is an own property/);
+        assert.strictEqual(hero.stash.size, 2);
+    });
+
     describe("strings with lone surrogates", () => {
         // e.g. a string sliced mid-emoji
         const cases: Array<[string, string]> = [
