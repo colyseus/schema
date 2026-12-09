@@ -48,8 +48,7 @@ export class Root {
 
     changeTrees: {[refId: number]: ChangeTree} = {};
 
-    // Recorded by add() and thrown by the Encoder, so the attach always
-    // completes and an app that catches it still has a consistent tree.
+    // set by add(), thrown by the Encoder — the attach itself never throws
     attachError: EncodeSchemaError | undefined = undefined;
 
     /**

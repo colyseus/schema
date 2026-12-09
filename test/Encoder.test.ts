@@ -37,6 +37,10 @@ describe("Encoder", () => {
         decodedState.decode(state.encode());
     });
 
+    // what `useDefineForClassFields: true` emits for a class field
+    const ownField = (ref: any, field: string, value: any) =>
+        Object.defineProperty(ref, field, { value, writable: true, enumerable: true, configurable: true });
+
     it("should throw a clear error when a field is an own property (useDefineForClassFields)", () => {
         class Item extends Schema {
             @type("string") name: string;
@@ -45,9 +49,8 @@ describe("Encoder", () => {
             @type({ map: Item }) items = new MapSchema<Item>();
         }
 
-        // what `useDefineForClassFields: true` emits for a class field initializer
         const state = new GameState();
-        Object.defineProperty(state, "items", { value: new MapSchema<Item>(), writable: true, enumerable: true, configurable: true });
+        ownField(state, "items", new MapSchema<Item>());
 
         assert.throws(() => new Encoder(state), /GameState\.items is an own property.*"useDefineForClassFields": false/);
     });
@@ -66,7 +69,7 @@ describe("Encoder", () => {
 
         const shadowed = () => {
             const inventory = new Inventory();
-            Object.defineProperty(inventory, "slots", { value: new ArraySchema<string>(), writable: true, enumerable: true, configurable: true });
+            ownField(inventory, "slots", new ArraySchema<string>());
             return inventory;
         };
         const attachments: Array<() => void> = [
@@ -113,7 +116,7 @@ describe("Encoder", () => {
 
         const shadowed = () => {
             const item = new Item();
-            Object.defineProperty(item, "name", { value: "a", writable: true, enumerable: true, configurable: true });
+            ownField(item, "name", "a");
             return item;
         };
         state.item = shadowed();
@@ -139,7 +142,7 @@ describe("Encoder", () => {
             @type(["string"]) slots = new ArraySchema<string>();
         }
         const inventory = new Inventory();
-        Object.defineProperty(inventory, "slots", { value: new ArraySchema<string>(), writable: true, enumerable: true, configurable: true });
+        ownField(inventory, "slots", new ArraySchema<string>());
 
         class Hero extends Schema {
             @type({ map: Inventory }) stash = new MapSchema<Inventory>();

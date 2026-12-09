@@ -67,9 +67,7 @@ export function assertInstanceType(
     }
 }
 
-// `useDefineForClassFields: true` turns class fields into own properties that
-// hide the @type() accessors, so nothing is tracked. Checked from Root.add();
-// a class is cached once an instance passes, so setters pay nothing extra.
+// `useDefineForClassFields: true` makes fields own properties that hide the @type() accessors
 const checkedClasses = new WeakSet<Function>();
 export function findShadowedAccessor(ref: any): EncodeSchemaError | undefined {
     const ctor = ref.constructor;
