@@ -132,9 +132,10 @@ function doubles(n: number): number[] {
 /**
  * A field accessor as the library installs it (`metadata[$descriptors]`):
  * `numberField` marks the number accessors, which store in `$values` (with a
- * presence bit) and not in `$slots`.
+ * presence bit) and not in `$slots`; `tracked`, the ones
+ * `getPropertyDescriptor` makes (a subclass takes its own: `Metadata.initialize`).
  */
-export type FieldAccessor = PropertyDescriptor & { numberField?: boolean };
+export type FieldAccessor = PropertyDescriptor & { numberField?: boolean, tracked?: true };
 
 export interface EncodeDescriptor {
     /** The class this describes (`descriptorOf`'s own-descriptor check). */
@@ -515,6 +516,7 @@ function buildDescriptor(ctor: any): EncodeDescriptor {
         numFields,
         valuesTemplate,
         slotsTemplate,
+        // (the accessors are dealt their copies the same way, per class definition: `annotations.accessorCopyOf`)
         allocFields: FIELD_ALLOCATORS[isSchema ? allocatorsDealt++ % FIELD_ALLOCATORS.length : 0],
         isNumber,
         numLow,

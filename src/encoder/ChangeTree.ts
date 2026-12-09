@@ -71,6 +71,7 @@ declare global {
 // Readers that almost always hit load the slot directly and let a miss throw:
 // a brand check would be a second lookup per hit. Readers where a miss is part
 // of the contract (`put`, `peek`) brand-check first: a caught miss costs ~2 µs.
+export type TreeReader = (target: any) => ChangeTree;
 class TreeStampTarget { constructor(target: object) { return target; } }
 class LocalTreeStamp extends TreeStampTarget {
     #tree: any;
@@ -80,13 +81,26 @@ class LocalTreeStamp extends TreeStampTarget {
     /**
      * Same load as `of`, as a SEPARATE function on purpose: inline-cache
      * feedback belongs to the function literal, and `of` is fed every shape in
-     * the process by the setters and the encoder (megamorphic). The decoder
+     * the process by Schema, the collections and the encoder (megamorphic). The decoder
      * only ever sees decoder-built shapes; with its own feedback slot its
      * per-chunk read stays polymorphic, as its `ref[$changes]` site used to be.
      */
     static ofDecoded(target: any): ChangeTree {
         try { return target.#tree; } catch { return LocalTreeStamp.ofAny(target)!; }
     }
+    /**
+     * `of`, sixteen times over, for the field setters: a class's setters take
+     * one of these (`annotations.accessorCopyOf`), so each load sees the
+     * instances of a few classes and stays a direct load. `of` itself is
+     * megamorphic (a hashed lookup per call) in any app with more than four
+     * classes and collections.
+     */
+    static readers: TreeReader[] = [
+        (t) => t.#tree, (t) => t.#tree, (t) => t.#tree, (t) => t.#tree,
+        (t) => t.#tree, (t) => t.#tree, (t) => t.#tree, (t) => t.#tree,
+        (t) => t.#tree, (t) => t.#tree, (t) => t.#tree, (t) => t.#tree,
+        (t) => t.#tree, (t) => t.#tree, (t) => t.#tree, (t) => t.#tree,
+    ];
     /** An array value: an ArraySchema's tree; a plain array has none. */
     static ofArray(target: any): ChangeTree | undefined {
         return (#tree in target) ? target.#tree : undefined;
@@ -135,6 +149,11 @@ if (loadedVersion !== VERSION) {
 export function stampTree(target: object, tree: any): void { new TreeStamp(target, tree); }
 /** The instance's tree, read as a data load (the `[$changes]` prototype accessor is slower on polymorphic sites). */
 export const treeOf = TreeStamp.of;
+/**
+ * `treeOf` per class, for its setters — see `TreeStamp.readers`. (A stamper
+ * published by a build without them: `treeOf` itself, as before.)
+ */
+export const TREE_READERS: TreeReader[] = TreeStamp.readers ?? [treeOf];
 /** `treeOf` for the decoder's hot loop — see `TreeStamp.ofDecoded`. */
 export const treeOfDecoded = TreeStamp.ofDecoded;
 /** `refIdOf` for decoder-side values (a primitive, or a ref this process built), on the decoder's own feedback. */
@@ -458,9 +477,10 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
      * The Schema instance's backing arrays (`undefined` for collections):
      * `values` is its `$values` (the number fields), `slots` its
      * `$slots` (every other field). Cached here so the generated field
-     * setters reach them through one `this[$changes]` load — a setter closure
-     * is shared by every class that declares that field shape, so each
-     * `this[...]` access in it is megamorphic; the tree's own fields are not.
+     * setters reach them through one load off the instance, its tree (the
+     * class's copy of `TreeStamp.readers`): a setter's code is shared by
+     * every class, so each further `this[...]` access in it would be
+     * megamorphic; the tree's own fields are not.
      *
      * Contract (the one place it is written down):
      * - Schema tree: `values === ref[$values]` and `slots === ref[$slots]`

@@ -1,6 +1,6 @@
 import * as assert from "assert";
 
-import { Schema, type, defineTypes, MapSchema, ArraySchema, Metadata, t } from "../src";
+import { Schema, type, defineTypes, deprecated, MapSchema, ArraySchema, Metadata, t } from "../src";
 import { schema, SchemaType } from "../src/annotations";
 import { getNormalizedType } from "../src/Metadata";
 import { assertDeepStrictEqualEncodeAll, createClientWithView, createInstanceFromReflection, encodeMultiple, getDecoder, getEncoder } from "./Schema";
@@ -235,6 +235,117 @@ describe("Definition Tests", () => {
             const decodedState = new MyExistingStructure();
             decodedState.decode(state.encode());
             assert.strictEqual((decodedState as any).name, "hello world!");
+        });
+    });
+
+    describe("many classes", () => {
+        // more classes than the accessors have copies (16)
+        const COUNT = 20;
+        const Point = schema({ x: t.number(), y: t.number() }, "ManyPoint");
+        const kinds: any[] = [];
+        const fields: any = {};
+        for (let k = 0; k < COUNT; k++) {
+            kinds.push(schema({
+                id: t.uint16(),
+                label: t.string(),
+                speed: t.float32(),
+                angle: t.quantized({ min: -180, max: 180, bits: 16 }),
+                bonus: t.number().optional(),
+                at: t.ref(Point),
+                tags: t.array("string"),
+            }, `Many${k}`));
+            fields[`kind${k}`] = t.ref(kinds[k]);
+        }
+        const World = schema(fields, "ManyWorld");
+        const Sub = kinds[3].extend({ extra: t.number() }, "ManySub");
+
+        it("each class reads and writes its own fields", () => {
+            const state: any = new World();
+            for (let k = 0; k < COUNT; k++) {
+                state[`kind${k}`] = new kinds[k]().assign({
+                    id: k, label: `kind ${k}`, speed: k + 0.5, angle: k - 35, at: new Point().assign({ x: k, y: 100 - k }),
+                });
+                state[`kind${k}`].tags.push(`tag ${k}`);
+            }
+            const decoded: any = new World();
+            const reflected: any = createInstanceFromReflection(state);
+            decoded.decode(state.encodeAll());
+            reflected.decode(state.encodeAll());
+
+            for (let k = 0; k < COUNT; k++) {
+                const sent = state[`kind${k}`];
+                assert.strictEqual(sent.bonus, undefined);
+                for (const read of [sent, decoded[`kind${k}`], reflected[`kind${k}`]]) {
+                    assert.strictEqual(read.id, k);
+                    assert.strictEqual(read.label, `kind ${k}`);
+                    assert.strictEqual(read.speed, k + 0.5);
+                    assert.strictEqual(read.angle, sent.angle);
+                    assert.strictEqual(read.at.y, 100 - k);
+                    assert.deepStrictEqual(read.tags.toArray(), [`tag ${k}`]);
+                }
+            }
+
+            // a patch: every class, every kind of setter
+            for (let k = 0; k < COUNT; k++) {
+                const sent = state[`kind${k}`];
+                sent.id = COUNT + k;
+                sent.label = `renamed ${k}`;
+                sent.speed += 0.25;
+                sent.angle = 90;
+                sent.bonus = k;
+                sent.at = new Point().assign({ x: -1, y: k });
+                sent.tags = new ArraySchema<string>("a", "b");
+            }
+            const patch = state.encode();
+            decoded.decode(patch);
+            reflected.decode(patch);
+            assert.strictEqual(state.kind19.bonus, 19);
+            assert.deepStrictEqual(decoded.toJSON(), state.toJSON());
+            assert.deepStrictEqual(reflected.toJSON(), state.toJSON());
+        });
+
+        it("a subclass takes accessors of its own for the fields it inherits", () => {
+            for (const name of ["id", "label", "speed", "angle", "bonus", "at", "tags"]) {
+                const own = Object.getOwnPropertyDescriptor(Sub.prototype, name)!;
+                const inherited = Object.getOwnPropertyDescriptor(kinds[3].prototype, name)!;
+                assert.ok(own !== undefined && own.get !== inherited.get && own.set !== inherited.set, name);
+            }
+
+            const state: any = new World();
+            state.kind3 = new Sub().assign({ id: 7, label: "sub", speed: 1.5, angle: 45, extra: 2.5 });
+            state.kind4 = new kinds[4]().assign({ id: 8, label: "base", speed: 3.5 });
+            const decoded: any = createInstanceFromReflection(state);
+            decoded.decode(state.encodeAll());
+            assert.strictEqual(state.kind3.bonus, undefined);
+
+            state.kind3.speed = 9.5;
+            state.kind3.bonus = 4;
+            state.kind3.tags.push("sub");
+            decoded.decode(state.encode());
+            assert.deepStrictEqual(decoded.toJSON(), state.toJSON());
+            const sub = decoded.kind3;
+            assert.deepStrictEqual([sub.id, sub.label, sub.speed, sub.bonus, sub.extra, sub.tags.toArray()], [7, "sub", 9.5, 4, 2.5, ["sub"]]);
+            assert.strictEqual(state.kind4.speed, 3.5);
+        });
+
+        it("a subclass keeps what is not the library's accessor", () => {
+            class Base extends Schema {
+                @type("number") x: number;
+                @type("string") name: string;
+                @type("number", { manual: true }) raw: number;
+                @deprecated() @type("number") old: number;
+            }
+            class Shouting extends Base {
+                @type("number") y: number;
+                // @ts-ignore (an accessor over a field of the parent)
+                get name() { return "!"; }
+                set name(_: string) {}
+            }
+            const names = Object.getOwnPropertyNames(Shouting.prototype);
+            assert.ok(names.includes("x") && names.includes("y"));
+            assert.ok(!names.includes("raw") && !names.includes("old"), "a manual and a deprecated field stay the parent's");
+            assert.strictEqual(new Shouting().name, "!");
+            assert.throws(() => new Shouting().old, /deprecated/);
         });
     });
 

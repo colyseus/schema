@@ -116,6 +116,30 @@ describeBundle("Cross-copy runtime interop (two bundle copies)", function () {
         assert.match(warnings[0], /versions 0\.0\.0 and /);
     });
 
+    it("a copy works with a shared stamper that has no per-class tree readers", async () => {
+        // (what a build from before them would have published)
+        const STAMP = Symbol.for("@colyseus/schema:TreeStamp");
+        const stamper = (globalThis as any)[STAMP];
+        const readers = stamper.readers;
+        assert.strictEqual(readers.length, 16);
+        delete stamper.readers;
+        let C: any;
+        try {
+            C = await importCopy();
+        } finally {
+            stamper.readers = readers;
+        }
+        const Thing = C.schema({ n: C.t.number(), s: C.t.string() }, "NoReadersThing");
+        const thing = new Thing().assign({ n: 1.5, s: "a" });
+        const encoder = new C.Encoder(thing);
+        const decoder = new C.Decoder(new Thing());
+        decoder.decode(encoder.encodeAll());
+        thing.n = 2.5;
+        thing.s = "b";
+        decoder.decode(encoder.encode());
+        assert.deepStrictEqual(decoder.state.toJSON(), { n: 2.5, s: "b" });
+    });
+
     it("encoders of both copies produce identical bytes and type tables", () => {
         const sA = new State(), sB = new State();
         const encA = new A.Encoder(sA), encB = new B.Encoder(sB);

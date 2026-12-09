@@ -1,4 +1,5 @@
 import { DefinitionType, getPropertyDescriptor, type MapKeyType } from "./annotations.js";
+import type { FieldAccessor } from "./encoder/EncodeDescriptor.js";
 import { MAP_KEY_TYPES } from "./encoding/spec.js";
 import { Schema, isSchemaBase } from "./Schema.js";
 import { defineRefAccessors } from "./encoder/ChangeTree.js";
@@ -171,6 +172,24 @@ function pushIndexList(metadata: any, key: string, index: number) {
         });
     }
     metadata[key].push(index);
+}
+
+/**
+ * Accessors of its own for the fields `constructor` inherits, in place of
+ * its parent's (see `annotations.accessorCopyOf`: an accessor shared with the
+ * parent meets the instances of every subclass). Not the fields without the
+ * library's tracked accessor — a `manual` field, a `@deprecated()` one that
+ * throws, a reflected class's — nor one the class declares itself.
+ */
+function ownInheritedAccessors(constructor: any, metadata: any) {
+    const descriptors: { [name: string]: FieldAccessor } = metadata[$descriptors];
+    for (let i = 0, last = metadata[$numFields] ?? -1; i <= last; i++) {
+        const field = metadata[i];
+        if (field === undefined || descriptors[field.name]?.tracked !== true || Object.prototype.hasOwnProperty.call(constructor.prototype, field.name)) continue;
+        const { complexTypeKlass, childType, keyType } = resolveFieldType(field.type);
+        Object.defineProperty(constructor.prototype, field.name,
+            descriptors[field.name] = getPropertyDescriptor(metadata, field.name, i, childType, complexTypeKlass, keyType, field.optional === true));
+    }
 }
 
 export const Metadata = {
@@ -437,7 +456,7 @@ export const Metadata = {
             fieldIndex,
             fieldName,
             normalized,
-            getPropertyDescriptor(fieldName, fieldIndex, childType, complexTypeKlass, keyType),
+            getPropertyDescriptor(metadata, fieldName, fieldIndex, childType, complexTypeKlass, keyType),
         );
 
         // Install accessor descriptor on the prototype (once per class field).
@@ -572,6 +591,8 @@ export const Metadata = {
                     configurable: true,
                     writable: true,
                 });
+
+                ownInheritedAccessors(constructor, metadata);
             }
         }
 

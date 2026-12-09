@@ -1,6 +1,6 @@
 import "./symbol.shim.js";
 import { Schema } from './Schema.js';
-import { treeOf, refTreeOf, NEEDS_ENQUEUE, SLOW_CHANGE, type ChangeTree } from './encoder/ChangeTree.js';
+import { treeOf, refTreeOf, NEEDS_ENQUEUE, SLOW_CHANGE, TREE_READERS, type ChangeTree, type TreeReader } from './encoder/ChangeTree.js';
 import { descriptorOf, dropNumber, hasNumber, markNumber, type FieldAccessor } from './encoder/EncodeDescriptor.js';
 import { ArraySchema } from './types/custom/ArraySchema.js';
 import { MapSchema } from './types/custom/MapSchema.js';
@@ -373,7 +373,7 @@ export function type (
                 fieldIndex,
                 field,
                 type,
-                getPropertyDescriptor(field, fieldIndex, childType, complexTypeKlass, keyType)
+                getPropertyDescriptor(metadata, field, fieldIndex, childType, complexTypeKlass, keyType)
             );
         }
 
@@ -431,8 +431,10 @@ function throwTypeMismatch(ref: any, fieldName: string, typeofTarget: string, va
 
 // The primitive setters below share one outline. One closure per (class,
 // field): every class that declares this field shape runs the same code, so
-// each `this[...]` access is megamorphic. Everything is therefore reached
-// through ONE such load (`this[$changes]`) and the tree's monomorphic fields:
+// each `this[...]` access in it would be megamorphic. Everything is therefore
+// reached through ONE load off the instance — its tree, read by the class's
+// own copy of the reader (`ownTree`, see `accessorCopyOf`) — and the tree's
+// monomorphic fields:
 // the tree's arrays instead of `this[$values]` / `this[$slots]`, its flags and
 // dirty mask instead of `this.constructor[$track](this[$changes], ...)`.
 //
@@ -445,9 +447,9 @@ function throwTypeMismatch(ref: any, fieldName: string, typeofTarget: string, va
  * and `undefined` / `null` clears it back to `0` (a DELETE on the wire).
  * `hasLow` tells an unset field from one holding `0`.
  */
-function makeNumberSetter(fieldIndex: number, bit: number) {
+function makeNumberSetter(ownTree: TreeReader, fieldIndex: number, bit: number) {
     return function (this: Schema, value: any) {
-        const tree = treeOf(this);
+        const tree = ownTree(this);
         const values = tree.values!;
         // (a field that holds no value reads 0 too: the presence bit tells them apart)
         if (value === values[fieldIndex] && (tree.hasLow & bit) !== 0) return;
@@ -469,9 +471,9 @@ function makeNumberSetter(fieldIndex: number, bit: number) {
  * {@link makeQuantizedSetter}). A function of its own, so the plain number
  * setter stays as small as it is.
  */
-function makeQuantizedNumberSetter(fieldIndex: number, bit: number, snap: QuantizeDescriptor) {
+function makeQuantizedNumberSetter(ownTree: TreeReader, fieldIndex: number, bit: number, snap: QuantizeDescriptor) {
     return function (this: Schema, value: any) {
-        const tree = treeOf(this);
+        const tree = ownTree(this);
         if (typeof value !== "number") { clearNumber(tree, fieldIndex, value); return; }
         value = dequantize(snap, quantize(snap, value));
         const values = tree.values!;
@@ -492,9 +494,9 @@ function makeQuantizedNumberSetter(fieldIndex: number, bit: number, snap: Quanti
  * high halves of the masks): rare enough not to earn them. `snap`: a
  * `t.quantized()` field's descriptor.
  */
-function makeGeneralNumberSetter(fieldIndex: number, snap: QuantizeDescriptor | undefined) {
+function makeGeneralNumberSetter(ownTree: TreeReader, fieldIndex: number, snap: QuantizeDescriptor | undefined) {
     return function (this: Schema, value: any) {
-        const tree = treeOf(this);
+        const tree = ownTree(this);
         if (typeof value !== "number") { clearNumber(tree, fieldIndex, value); return; }
         if (snap !== undefined) value = dequantize(snap, quantize(snap, value));
         const values = tree.values!;
@@ -514,13 +516,13 @@ function clearNumber(tree: ChangeTree, fieldIndex: number, value: any): void {
 }
 
 /** Setter of a primitive field kept in `$slots`: strings, booleans, bigints, custom types and optional numbers. */
-function makePrimitiveSetter(fieldName: string, fieldIndex: number, type: string) {
+function makePrimitiveSetter(ownTree: TreeReader, fieldName: string, fieldIndex: number, type: string) {
     const typeofTarget = PRIMITIVE_TYPEOF[type]; // undefined for custom types
     const checked = typeofTarget !== undefined && type !== "boolean";
     const low = fieldIndex < 32;
     const bit = 1 << (fieldIndex & 31);
     return function (this: Schema, value: any) {
-        const tree = treeOf(this);
+        const tree = ownTree(this);
         const slots = tree.slots!;
         const previousValue = slots[fieldIndex];
         if (value === previousValue) return;
@@ -540,9 +542,9 @@ function makePrimitiveSetter(fieldName: string, fieldIndex: number, type: string
     };
 }
 
-function makeSchemaRefSetter(fieldName: string, fieldIndex: number, type: typeof Schema) {
+function makeSchemaRefSetter(ownTree: TreeReader, fieldName: string, fieldIndex: number, type: typeof Schema) {
     return function (this: Schema, value: any) {
-        const changeTree = treeOf(this);
+        const changeTree = ownTree(this);
         const slots = changeTree.slots!;
         const previousValue = slots[fieldIndex];
         if (value === previousValue) return;
@@ -569,6 +571,7 @@ function makeSchemaRefSetter(fieldName: string, fieldIndex: number, type: typeof
 }
 
 function makeCollectionSetter(
+    ownTree: TreeReader,
     _fieldName: string,
     fieldIndex: number,
     type: DefinitionType,
@@ -579,7 +582,7 @@ function makeCollectionSetter(
     const isMapKlass = complexTypeKlass.constructor === MapSchema;
     const mapKeyType: MapKeyType | undefined = isMapKlass ? (keyType ?? "string") : undefined;
     return function (this: Schema, value: any) {
-        const changeTree = treeOf(this);
+        const changeTree = ownTree(this);
         const slots = changeTree.slots!;
         const previousValue = slots[fieldIndex];
         if (value === previousValue) return;
@@ -637,10 +640,10 @@ function makeCollectionSetter(
  * value at send (a lossless round-trip). Change tracking keys on the SNAPPED
  * value, so a sub-step jitter that quantizes to the same integer emits no delta.
  */
-function makeQuantizedSetter(fieldName: string, fieldIndex: number, desc: QuantizeDescriptor) {
+function makeQuantizedSetter(ownTree: TreeReader, fieldName: string, fieldIndex: number, desc: QuantizeDescriptor) {
     // (an `.optional()` one, kept in `$slots`: the others take a number setter)
     return function (this: Schema, value: any) {
-        const tree = treeOf(this);
+        const tree = ownTree(this);
         const slots = tree.slots!;
         const previousValue = slots[fieldIndex];
         if (value !== undefined && value !== null) {
@@ -663,7 +666,73 @@ export function isNumberType(type: DefinitionType): boolean {
     return (typeof type === "string") ? PRIMITIVE_TYPEOF[type] === "number" : isQuantizedType(type);
 }
 
+type GetterFactory = (fieldIndex: number) => (this: any) => any;
+
+// the two getters, sixteen times each: see `accessorCopyOf`
+const NUMBER_GETTERS: GetterFactory[] = [
+    (i) => function () { return this[$values][i]; }, (i) => function () { return this[$values][i]; },
+    (i) => function () { return this[$values][i]; }, (i) => function () { return this[$values][i]; },
+    (i) => function () { return this[$values][i]; }, (i) => function () { return this[$values][i]; },
+    (i) => function () { return this[$values][i]; }, (i) => function () { return this[$values][i]; },
+    (i) => function () { return this[$values][i]; }, (i) => function () { return this[$values][i]; },
+    (i) => function () { return this[$values][i]; }, (i) => function () { return this[$values][i]; },
+    (i) => function () { return this[$values][i]; }, (i) => function () { return this[$values][i]; },
+    (i) => function () { return this[$values][i]; }, (i) => function () { return this[$values][i]; },
+];
+const SLOT_GETTERS: GetterFactory[] = [
+    (i) => function () { return this[$slots][i]; }, (i) => function () { return this[$slots][i]; },
+    (i) => function () { return this[$slots][i]; }, (i) => function () { return this[$slots][i]; },
+    (i) => function () { return this[$slots][i]; }, (i) => function () { return this[$slots][i]; },
+    (i) => function () { return this[$slots][i]; }, (i) => function () { return this[$slots][i]; },
+    (i) => function () { return this[$slots][i]; }, (i) => function () { return this[$slots][i]; },
+    (i) => function () { return this[$slots][i]; }, (i) => function () { return this[$slots][i]; },
+    (i) => function () { return this[$slots][i]; }, (i) => function () { return this[$slots][i]; },
+    (i) => function () { return this[$slots][i]; }, (i) => function () { return this[$slots][i]; },
+];
+const copiesDealt = new WeakMap<object, number>();
+let copiesNext = 0;
+
+/**
+ * Which copy of the getters and of the tree reader (`TREE_READERS`) the
+ * accessors of the class owning `metadata` take: a running number, dealt in
+ * turn and taken modulo the copies there are.
+ *
+ * V8 keeps what a load has seen per function literal. With one getter literal
+ * for every class, `this[$values]` meets the instances of all of them, and
+ * past four classes each read is a hashed lookup (measured: a get 3 → 6 ns, a
+ * set 8.5 → 13 ns). A copy meets only the classes it was dealt to: one, up to
+ * sixteen classes; no more than four, up to sixty-four.
+ *
+ * A subclass takes accessors of its own for the fields it inherits
+ * (`Metadata.initialize`): through its parent's, a base class with five
+ * subclasses would be back to the hashed lookup on the fields they share.
+ * (Like the field allocators, dealt per class at its first instance:
+ * `EncodeDescriptor.FIELD_ALLOCATORS`.)
+ *
+ * The setters are too large to copy: they call the class's copy of the tree
+ * reader instead. Where a call site knows its class, V8 knows the setter,
+ * hence the reader, and inlines both. (A getter doing the same would spend
+ * more of its caller's inlining budget than the load it replaces.)
+ */
+function accessorCopyOf(metadata: object): number {
+    let dealt = copiesDealt.get(metadata);
+    if (dealt === undefined) copiesDealt.set(metadata, dealt = copiesNext++);
+    return dealt;
+}
+
+function getterOf(copy: number, fieldIndex: number, numberField: boolean): (this: any) => any {
+    const getters = numberField ? NUMBER_GETTERS : SLOT_GETTERS;
+    return getters[copy % getters.length](fieldIndex);
+}
+
+/** The getter of a field kept in the instance's `$values` (`numberField`) or `$slots`, for the class owning `metadata`. */
+export function makeFieldGetter(metadata: object, fieldIndex: number, numberField: boolean): (this: any) => any {
+    return getterOf(accessorCopyOf(metadata), fieldIndex, numberField);
+}
+
+/** `metadata`: of the class whose prototype takes the accessor. */
 export function getPropertyDescriptor(
+    metadata: object,
     fieldName: string,
     fieldIndex: number,
     type: DefinitionType,
@@ -672,31 +741,31 @@ export function getPropertyDescriptor(
     optional: boolean = false,
 ): FieldAccessor {
     const numberField = !complexTypeKlass && !optional && isNumberType(type);
+    const copy = accessorCopyOf(metadata);
+    const ownTree = TREE_READERS[copy % TREE_READERS.length];
     let setter: (this: Schema, value: any) => void;
     if (complexTypeKlass) {
-        setter = makeCollectionSetter(fieldName, fieldIndex, type, complexTypeKlass, keyType);
+        setter = makeCollectionSetter(ownTree, fieldName, fieldIndex, type, complexTypeKlass, keyType);
     } else if (typeof type === "string") {
-        setter = !numberField ? makePrimitiveSetter(fieldName, fieldIndex, type)
-            : (fieldIndex < 32) ? makeNumberSetter(fieldIndex, 1 << fieldIndex)
-            : makeGeneralNumberSetter(fieldIndex, undefined);
+        setter = !numberField ? makePrimitiveSetter(ownTree, fieldName, fieldIndex, type)
+            : (fieldIndex < 32) ? makeNumberSetter(ownTree, fieldIndex, 1 << fieldIndex)
+            : makeGeneralNumberSetter(ownTree, fieldIndex, undefined);
     } else if (isQuantizedType(type)) {
-        setter = !numberField ? makeQuantizedSetter(fieldName, fieldIndex, type.quantized)
-            : (fieldIndex < 32) ? makeQuantizedNumberSetter(fieldIndex, 1 << fieldIndex, type.quantized)
-            : makeGeneralNumberSetter(fieldIndex, type.quantized);
+        setter = !numberField ? makeQuantizedSetter(ownTree, fieldName, fieldIndex, type.quantized)
+            : (fieldIndex < 32) ? makeQuantizedNumberSetter(ownTree, fieldIndex, 1 << fieldIndex, type.quantized)
+            : makeGeneralNumberSetter(ownTree, fieldIndex, type.quantized);
     } else {
-        setter = makeSchemaRefSetter(fieldName, fieldIndex, type as typeof Schema);
+        setter = makeSchemaRefSetter(ownTree, fieldName, fieldIndex, type as typeof Schema);
     }
     // Quantized stores the already-snapped float, so the getter is the plain
     // array read — the field yields dequant(q) with no per-read math.
     return {
-        // off the instance, not its tree: these two loads see only the classes that declare such a field
-        get: numberField
-            ? function (this: Schema) { return this[$values][fieldIndex]; }
-            : function (this: Schema) { return this[$slots][fieldIndex]; },
+        get: getterOf(copy, fieldIndex, numberField),
         set: setter,
         enumerable: true,
         configurable: true,
         numberField,
+        tracked: true,
     };
 }
 
@@ -1127,7 +1196,7 @@ export function schema<
             // An optional number reads `undefined` while unset: it takes the
             // `$slots` accessor in place of the number one `setFields` installed.
             if (!field.deprecated && isNumberType(field.type)) {
-                const accessor = getPropertyDescriptor(fieldName, field.index, field.type, false, undefined, true);
+                const accessor = getPropertyDescriptor(metadata, fieldName, field.index, field.type, false, undefined, true);
                 metadata[$descriptors][fieldName] = accessor;
                 Object.defineProperty(klass.prototype, fieldName, accessor);
             }
