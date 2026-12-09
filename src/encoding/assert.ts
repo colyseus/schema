@@ -68,16 +68,12 @@ export function assertInstanceType(
 }
 
 // `useDefineForClassFields: true` makes fields own properties that hide the @type() accessors
-const checkedClasses = new WeakSet<Function>();
-export function findShadowedAccessor(ref: any): EncodeSchemaError | undefined {
+export function assertNoShadowedAccessor(ref: any) {
     const ctor = ref.constructor;
-    if (checkedClasses.has(ctor)) { return undefined; }
     const descriptors = ctor[Symbol.metadata]?.[$descriptors];
     for (const field in descriptors) {
         if (descriptors[field].get !== undefined && Object.prototype.hasOwnProperty.call(ref, field)) {
-            return new EncodeSchemaError(`@colyseus/schema: ${ctor.name}.${field} is an own property that hides its synced accessor, so its changes are never tracked. Set "useDefineForClassFields": false (TypeScript, esbuild); in plain JavaScript, assign it in the constructor instead of declaring a class field.`);
+            throw new EncodeSchemaError(`@colyseus/schema: ${ctor.name}.${field} is an own property that hides its synced accessor, so its changes are never tracked. Set "useDefineForClassFields": false (TypeScript, esbuild); in plain JavaScript, assign it in the constructor instead of declaring a class field.`);
         }
     }
-    checkedClasses.add(ctor);
-    return undefined;
 }

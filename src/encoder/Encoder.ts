@@ -19,6 +19,7 @@ import { forEachLiveWithCtx as _forEachLiveWithCtx } from "./changeTree/liveIter
 import { forEachChildWithCtx as _forEachChildWithCtx } from "./changeTree/treeAttachment.js";
 import { drainFilterRefresh } from "./changeTree/inheritedFlags.js";
 import { streamHasBroadcastBacklog, streamHasViewBacklog } from "./streaming.js";
+import { assertNoShadowedAccessor } from "../encoding/assert.js";
 
 /**
  * Reusable context passed to the recorder's forEachWithCtx to iterate changes
@@ -313,16 +314,8 @@ export class Encoder<T extends Schema = any> {
 
     protected setState(state: T) {
         this.state = state;
+        assertNoShadowedAccessor(state); // before attaching, so a retry throws again
         this.state[$changes].setRoot(this.root);
-        this.checkAttachError();
-    }
-
-    // thrown before any state is touched, so the queued changes encode on the next call
-    private checkAttachError(): void {
-        const error = this.root.attachError;
-        if (error === undefined) { return; }
-        this.root.attachError = undefined;
-        throw error;
     }
 
     private _encodeCtx: EncodeCtx = {
@@ -374,7 +367,6 @@ export class Encoder<T extends Schema = any> {
         initialOffset: number,
         unreliable: boolean,
     ): Uint8Array {
-        this.checkAttachError();
         // Settle any pending per-edge filter re-derivations before routing
         // fields to channels (see inheritedFlags.drainFilterRefresh).
         if (this.root.pendingFilterRefresh.length > 0) drainFilterRefresh(this.root);
@@ -464,7 +456,6 @@ export class Encoder<T extends Schema = any> {
         view?: StateView,
         initialOffset: number = it.offset
     ): Uint8Array {
-        this.checkAttachError();
         // Full-sync splits fields by the same isFiltered classification.
         if (this.root.pendingFilterRefresh.length > 0) drainFilterRefresh(this.root);
 
@@ -559,7 +550,6 @@ export class Encoder<T extends Schema = any> {
         it: Iterator,
         bytes: Uint8Array = this.sharedBuffer
     ) {
-        this.checkAttachError();
         const viewOffset = it.offset;
 
         // Stream priority pass: drain up to `maxPerTick` per-view entries
