@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The
 format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [5.0.53]
+
+### Fixed
+
+- `new Encoder()` now throws a clear error when the state class was compiled with `"useDefineForClassFields": true`, instead of nothing being synced or `encode()` failing later with `Cannot read properties of undefined`. A child class compiled that way logs a one-time warning when attached. Thanks @JROtto5! [#256](https://github.com/colyseus/schema/pull/256)
+
 ## [5.0.52]
 
 ### Fixed
