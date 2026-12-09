@@ -3,6 +3,7 @@ import * as assert from "assert";
 import { Schema, type, ArraySchema, MapSchema, Reflection, Iterator, StateView, view, $changes } from "../src";
 import { Decoder } from "../src/decoder/Decoder";
 import { Encoder } from "../src/encoder/Encoder";
+import { readUvarint } from "../src/encoding/varint";
 import { CallbackProxy, getDecoderStateCallbacks, SchemaCallbackProxy } from "../src/decoder/strategy/getDecoderStateCallbacks";
 
 // augment Schema to add encode/decode methods
@@ -82,11 +83,41 @@ export function assertRefParity(encoderRoot: { refCount: any, changeTrees: any }
     }
 }
 
-/** One tick: encode, discard, and apply the patch on every decoder. */
-export function tick(encoder: Encoder, ...decoders: Decoder[]): void {
+/** One tick: encode, discard, and apply the patch on every decoder. Returns the patch. */
+export function tick(encoder: Encoder, ...decoders: Decoder[]): Uint8Array {
     const patch = encoder.encode().slice();
     encoder.discardChanges();
     for (const decoder of decoders) decoder.decode(patch);
+    return patch;
+}
+
+/** Walk a message: `[{ refId, run, len }]` (headers decoded like the Decoder does). */
+export function chunksOf(bytes: Uint8Array) {
+    const it = { offset: 0 };
+    const out: Array<{ refId: number, run: boolean, len: number }> = [];
+    let prev = -1;
+    while (it.offset < bytes.byteLength) {
+        const h = readUvarint(bytes, it);
+        let refId: number;
+        if (h % 2 === 1) refId = (h - 1) / 2;
+        else { const z = h / 2; refId = prev + ((z % 2 === 1) ? -((z + 1) / 2) : z / 2); }
+        prev = refId;
+        const l = readUvarint(bytes, it);
+        const len = (l - (l % 2)) / 2;
+        out.push({ refId, run: l % 2 === 1, len });
+        it.offset += len;
+    }
+    return out;
+}
+
+/**
+ * `field` of `ref` never received a value: it is left out of `toJSON()` and
+ * reads as nothing — `undefined`, or the `0` a number field reads while unset.
+ */
+export function assertUnset(ref: any, field: string, message?: string): void {
+    assert.strictEqual(ref.toJSON()[field], undefined, message);
+    const value = ref[field];
+    assert.ok(value === undefined || value === 0, message ?? `"${field}" holds ${value}`);
 }
 
 /** Every reachable tree has an id of this Root, registered to itself (a collision overwrites the table entry). */

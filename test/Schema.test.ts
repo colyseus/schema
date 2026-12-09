@@ -10,6 +10,7 @@ import * as assert from "assert";
 import { State, Player, DeepState, DeepMap, DeepChild, Position, DeepEntity, assertDeepStrictEqualEncodeAll, createInstanceFromReflection, getEncoder, tick, assertOwnIds } from "./Schema";
 import { Schema, ArraySchema, MapSchema, type, view, Metadata, $changes, Encoder, Decoder, SetSchema, StateView, schema, t, ToJSON, $refId } from "../src";
 import { getNormalizedType } from "../src/Metadata";
+import { assertUnset } from "./Schema";
 
 describe("Type: Schema", () => {
 
@@ -956,7 +957,7 @@ describe("Type: Schema", () => {
             assert.ok(state.player instanceof Player);
             assert.strictEqual(state.player[$changes].parent, state);
             assert.strictEqual(state.player.name, "Jake Badlands");
-            assert.strictEqual(state.player.x, undefined);
+            assert.strictEqual(state.player.toJSON().x, undefined);
             assert.strictEqual(state.player.y, 50);
 
             const decodedState = new State();
@@ -969,7 +970,7 @@ describe("Type: Schema", () => {
 
             assert.ok(decodedPlayerReference instanceof Player);
             assert.strictEqual(decodedState.player.name, "Jake Badlands");
-            assert.strictEqual(decodedState.player.x, undefined, "unset variable should be undefined");
+            assertUnset(decodedState.player, "x", "unset variable should be undefined");
             assert.strictEqual(decodedState.player.y, 50);
 
             /**
@@ -1145,7 +1146,7 @@ describe("Type: Schema", () => {
 
             state.myNumber = null;
             decodedState.decode(state.encode());
-            assert.strictEqual(decodedState.myNumber, undefined);
+            assert.strictEqual(decodedState.toJSON().myNumber, undefined);
 
             state.myNumber = Infinity;
             decodedState.decode(state.encode());
@@ -1161,7 +1162,7 @@ describe("Type: Schema", () => {
 
             state.uint8 = null;
             decodedState.decode(state.encode());
-            assert.strictEqual(decodedState.uint8, undefined);
+            assert.strictEqual(decodedState.toJSON().uint8, undefined);
 
             assert.throws(() => {
                 (state as any).myNumber = {};

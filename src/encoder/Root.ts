@@ -1,5 +1,5 @@
 import { TypeContext } from "../types/TypeContext.js";
-import { ChangeTree, ChangeTreeList, createChangeTreeList, PENDING_FILTER_REFRESH, type ChangeTreeNode } from "./ChangeTree.js";
+import { ChangeTree, ChangeTreeList, createChangeTreeList, NEEDS_ENQUEUE, PENDING_FILTER_REFRESH, type ChangeTreeNode } from "./ChangeTree.js";
 import { $changes, $refId } from "../types/symbols.js";
 import { RefTable } from "../RefTable.js";
 import { spliceOne } from "../types/utils.js";
@@ -272,6 +272,7 @@ export class Root {
             // Only remove "root" reference if it's the last reference
             //
             changeTree.root = undefined;
+            changeTree.flags &= ~NEEDS_ENQUEUE; // no queue to join while detached
             this.changeTrees.delete(refId);
 
             // Streamable-collection detach (StreamSchema + any `.stream()`
@@ -405,6 +406,7 @@ export class Root {
     ) {
         if (existingNode) { return; }
         changeTree.changesNode = this._appendToList(this.changes, changeTree);
+        changeTree.flags &= ~NEEDS_ENQUEUE;
     }
 
     public enqueueUnreliable(
@@ -481,6 +483,7 @@ export class Root {
         }
 
         changeTree[nodeField] = undefined;
+        if (nodeField === "changesNode" && changeTree.root !== undefined) changeTree.flags |= NEEDS_ENQUEUE;
         this.releaseNode(node);
         return true;
     }

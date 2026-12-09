@@ -1,5 +1,6 @@
 import { Metadata } from "../../Metadata.js";
 import { refIdOf, decodedRefIdOf } from "../../encoder/ChangeTree.js";
+import { valueIfSet } from "../../encoder/EncodeDescriptor.js";
 import { Collection, NonFunctionPropNames, CollectionLike } from "../../types/HelperTypes.js";
 import type { IRef, Ref } from "../../encoder/ChangeTree.js";
 import { Decoder } from "../Decoder.js";
@@ -169,7 +170,7 @@ export class StateCallbackStrategy<TState extends IRef> {
         //
         // Call handler immediately if property is already available.
         //
-        const currentValue = (instance as any)[propertyName];
+        const currentValue = valueIfSet(instance, propertyName);
         if (immediate && currentValue !== null && currentValue !== undefined) {
             handler(currentValue, undefined as any);
         }
@@ -328,7 +329,7 @@ export class StateCallbackStrategy<TState extends IRef> {
 
         const action = () => {
             for (const prop of properties!) {
-                const fromValue = (from as any)[prop];
+                const fromValue = valueIfSet(from, prop);
                 if (fromValue !== undefined) {
                     (to as any)[prop] = fromValue;
                 }

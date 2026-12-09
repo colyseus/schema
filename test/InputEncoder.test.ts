@@ -393,7 +393,7 @@ describe("InputEncoder / InputDecoder", () => {
         new InputDecoder(dst).decode(bytes);
 
         assert.strictEqual(dst.a, 10);
-        assert.strictEqual(dst.b, undefined);
+        assert.strictEqual(dst.toJSON().b, undefined);
         assert.strictEqual(dst.c, 30);
     });
 

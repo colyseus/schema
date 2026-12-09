@@ -1,8 +1,8 @@
 import { OPERATION } from "../encoding/spec.js";
-import { decodedRefIdOf } from "../encoder/ChangeTree.js";
+import { decodedRefIdOf, treeOfDecoded } from "../encoder/ChangeTree.js";
 import { descriptorOf, fieldOf } from "../encoder/EncodeDescriptor.js";
 import { Schema } from "../Schema.js";
-import { $resyncPrune, $patchOnlyFieldIndexes, $values } from "../types/symbols.js";
+import { $resyncPrune, $patchOnlyFieldIndexes } from "../types/symbols.js";
 import type { Decoder } from "./Decoder.js";
 import type { DataChange } from "./DecodeOperation.js";
 
@@ -129,14 +129,14 @@ function sweepSchema(decoder: Decoder, ref: Schema, seen: Set<number>, changes: 
     const refIndexes = desc.refIndexes;
     if (refIndexes.length === 0) { return; }
     const patchOnly = desc.metadata?.[$patchOnlyFieldIndexes] as number[] | undefined;
-    const values = (ref as any)[$values];
+    const tree: any = treeOfDecoded(ref);
 
     for (let i = 0; i < refIndexes.length; i++) {
         const fieldIndex = refIndexes[i];
         // @patchOnly fields are never in a snapshot — leave them alone.
         if (patchOnly?.includes(fieldIndex)) { continue; }
 
-        const value = fieldOf(desc, ref, values, fieldIndex);
+        const value = fieldOf(desc, ref, tree, fieldIndex);
         if (!value) { continue; }
 
         if (Schema.is(desc.types[fieldIndex])) {

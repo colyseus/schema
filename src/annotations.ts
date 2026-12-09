@@ -1,11 +1,11 @@
 import "./symbol.shim.js";
 import { Schema } from './Schema.js';
-import { treeOf, refTreeOf } from './encoder/ChangeTree.js';
-import { descriptorOf } from './encoder/EncodeDescriptor.js';
+import { treeOf, refTreeOf, SLOW_CHANGE, type ChangeTree } from './encoder/ChangeTree.js';
+import { descriptorOf, dropNumber, hasNumber, markNumber, type FieldAccessor } from './encoder/EncodeDescriptor.js';
 import { ArraySchema } from './types/custom/ArraySchema.js';
 import { MapSchema } from './types/custom/MapSchema.js';
 import { getNormalizedType, Metadata, resolveFieldType } from "./Metadata.js";
-import { $applyKeyType, $childType, $descriptors, $encoders, $keyType, $numFields, $values } from "./types/symbols.js";
+import { $applyKeyType, $childType, $descriptors, $encoders, $keyType, $numFields, $slots, $values } from "./types/symbols.js";
 import { encode } from "./encoding/encode.js";
 import { TypeDefinition } from "./types/registry.js";
 import { CollectionKind, OPERATION } from "./encoding/spec.js";
@@ -422,48 +422,100 @@ const PRIMITIVE_TYPEOF: Record<string, "number" | "string" | "boolean" | "bigint
     boolean: "boolean",
 };
 
-function makePrimitiveSetter(fieldName: string, fieldIndex: number, type: string) {
-    const typeofTarget = PRIMITIVE_TYPEOF[type]; // undefined for custom types
-    const allowNull = type === "string";
-    const isBool = type === "boolean";
-    // One closure per (class, field): every class that declares this field
-    // shape runs the same code, so each `this[...]` access here is
-    // megamorphic. Everything is therefore reached through ONE such load
-    // (`this[$changes]`) and the tree's monomorphic fields: `tree.values`
-    // instead of `this[$values]`, `tree.change()` instead of
-    // `this.constructor[$track](this[$changes], ...)`.
+function throwTypeMismatch(ref: any, fieldName: string, typeofTarget: string, value: any): never {
+    const ctorSuffix = (value && value.constructor) ? ` (${value.constructor.name})` : '';
+    throw new EncodeSchemaError(
+        `a '${typeofTarget}' was expected, but '${JSON.stringify(value)}'${ctorSuffix} was provided in ${ref.constructor.name}#${fieldName}`
+    );
+}
+
+// The primitive setters below share one outline. One closure per (class,
+// field): every class that declares this field shape runs the same code, so
+// each `this[...]` access is megamorphic. Everything is therefore reached
+// through ONE such load (`this[$changes]`) and the tree's monomorphic fields:
+// the tree's arrays instead of `this[$values]` / `this[$slots]`, its flags and
+// dirty mask instead of `this.constructor[$track](this[$changes], ...)`.
+//
+// Recording the change is one OR into the tree's dirty mask (a dirty field
+// with no explicit op is an ADD); `SLOW_CHANGE` names what sends it through
+// `tree.change()` instead.
+
+/**
+ * Setter of a number field (index < 32): the value is stored in `$values`,
+ * and `undefined` / `null` clears it back to `0` (a DELETE on the wire).
+ * `hasLow` tells an unset field from one holding `0`.
+ */
+function makeNumberSetter(fieldName: string, fieldIndex: number) {
+    const bit = 1 << fieldIndex;
     return function (this: Schema, value: any) {
         const tree = treeOf(this);
         const values = tree.values!;
-        const previousValue = values[fieldIndex];
+        if (value === values[fieldIndex] && (value !== 0 || (tree.hasLow & bit) !== 0)) return;
+        if (typeof value !== "number") { clearNumber(this, tree, fieldName, fieldIndex, value); return; }
+        values[fieldIndex] = value;
+        tree.hasLow |= bit;
+        if ((tree.flags & SLOW_CHANGE) !== 0) { tree.change(fieldIndex, OPERATION.ADD); return; }
+        tree.dirtyLow |= bit;
+    };
+}
+
+/**
+ * {@link makeNumberSetter} without its shortcuts, for the number fields rare
+ * enough not to earn them: field indexes 32–63 (the high halves of the
+ * masks), and `t.quantized()` fields, which `snap` first rounds to the
+ * wire-exact value (see {@link makeQuantizedSetter}).
+ */
+function makeGeneralNumberSetter(fieldName: string, fieldIndex: number, snap: QuantizeDescriptor | undefined) {
+    return function (this: Schema, value: any) {
+        const tree = treeOf(this);
+        if (typeof value !== "number") { clearNumber(this, tree, fieldName, fieldIndex, value); return; }
+        if (snap !== undefined) value = dequantize(snap, quantize(snap, value));
+        const values = tree.values!;
+        if (value === values[fieldIndex] && hasNumber(tree, fieldIndex)) return;
+        values[fieldIndex] = value;
+        markNumber(tree, fieldIndex);
+        tree.change(fieldIndex, OPERATION.ADD);
+    };
+}
+
+/** A number field assigned something that is not a number: `undefined` / `null` clear it, anything else throws. */
+function clearNumber(ref: any, tree: ChangeTree, fieldName: string, fieldIndex: number, value: any): void {
+    if (value !== undefined && value !== null) throwTypeMismatch(ref, fieldName, "number", value);
+    if (!hasNumber(tree, fieldIndex)) return;
+    tree.delete(fieldIndex);
+    dropNumber(tree, fieldIndex);
+}
+
+/** Setter of a primitive field kept in `$slots`: strings, booleans, bigints, custom types and optional numbers. */
+function makePrimitiveSetter(fieldName: string, fieldIndex: number, type: string) {
+    const typeofTarget = PRIMITIVE_TYPEOF[type]; // undefined for custom types
+    const checked = typeofTarget !== undefined && type !== "boolean";
+    const low = fieldIndex < 32;
+    const bit = 1 << (fieldIndex & 31);
+    return function (this: Schema, value: any) {
+        const tree = treeOf(this);
+        const slots = tree.slots!;
+        const previousValue = slots[fieldIndex];
         if (value === previousValue) return;
 
         if (value !== undefined && value !== null) {
             // Inlined assertType primitive check.
-            if (
-                !isBool &&
-                typeofTarget !== undefined &&
-                typeof value !== typeofTarget &&
-                !(allowNull && value === null)
-            ) {
-                const ctorSuffix = (value && value.constructor) ? ` (${value.constructor.name})` : '';
-                throw new EncodeSchemaError(
-                    `a '${typeofTarget}' was expected, but '${JSON.stringify(value)}'${ctorSuffix} was provided in ${this.constructor.name}#${fieldName}`
-                );
-            }
-            tree.change(fieldIndex, OPERATION.ADD);
-        } else if (previousValue !== undefined && previousValue !== null) {
-            tree.delete(fieldIndex);
+            if (checked && typeof value !== typeofTarget) throwTypeMismatch(this, fieldName, typeofTarget, value);
+            slots[fieldIndex] = value;
+            if ((tree.flags & SLOW_CHANGE) !== 0 || !low) { tree.change(fieldIndex, OPERATION.ADD); return; }
+            tree.dirtyLow |= bit;
+            return;
         }
-        values[fieldIndex] = value;
+        if (previousValue !== undefined && previousValue !== null) tree.delete(fieldIndex);
+        slots[fieldIndex] = value;
     };
 }
 
 function makeSchemaRefSetter(fieldName: string, fieldIndex: number, type: typeof Schema) {
     return function (this: Schema, value: any) {
         const changeTree = treeOf(this);
-        const values = changeTree.values!;
-        const previousValue = values[fieldIndex];
+        const slots = changeTree.slots!;
+        const previousValue = slots[fieldIndex];
         if (value === previousValue) return;
 
         if (value !== undefined && value !== null) {
@@ -483,7 +535,7 @@ function makeSchemaRefSetter(fieldName: string, fieldIndex: number, type: typeof
         } else if (previousValue !== undefined && previousValue !== null) {
             changeTree.delete(fieldIndex);
         }
-        values[fieldIndex] = value;
+        slots[fieldIndex] = value;
     };
 }
 
@@ -499,8 +551,8 @@ function makeCollectionSetter(
     const mapKeyType: MapKeyType | undefined = isMapKlass ? (keyType ?? "string") : undefined;
     return function (this: Schema, value: any) {
         const changeTree = treeOf(this);
-        const values = changeTree.values!;
-        const previousValue = values[fieldIndex];
+        const slots = changeTree.slots!;
+        const previousValue = slots[fieldIndex];
         if (value === previousValue) return;
 
         if (value !== undefined && value !== null) {
@@ -543,7 +595,7 @@ function makeCollectionSetter(
         } else if (previousValue !== undefined && previousValue !== null) {
             changeTree.delete(fieldIndex);
         }
-        values[fieldIndex] = value;
+        slots[fieldIndex] = value;
     };
 }
 
@@ -557,16 +609,13 @@ function makeCollectionSetter(
  * value, so a sub-step jitter that quantizes to the same integer emits no delta.
  */
 function makeQuantizedSetter(fieldName: string, fieldIndex: number, desc: QuantizeDescriptor) {
+    // (an `.optional()` one, kept in `$slots`: the others take `makeGeneralNumberSetter`)
     return function (this: Schema, value: any) {
         const tree = treeOf(this);
-        const values = tree.values!;
-        const previousValue = values[fieldIndex];
+        const slots = tree.slots!;
+        const previousValue = slots[fieldIndex];
         if (value !== undefined && value !== null) {
-            if (typeof value !== "number") {
-                throw new EncodeSchemaError(
-                    `a 'number' was expected, but '${JSON.stringify(value)}' was provided in ${this.constructor.name}#${fieldName}`
-                );
-            }
+            if (typeof value !== "number") throwTypeMismatch(this, fieldName, "number", value);
             value = dequantize(desc, quantize(desc, value)); // snap to wire-exact
             if (value === previousValue) return;
             tree.change(fieldIndex, OPERATION.ADD);
@@ -576,8 +625,13 @@ function makeQuantizedSetter(fieldName: string, fieldIndex: number, desc: Quanti
                 tree.delete(fieldIndex);
             }
         }
-        values[fieldIndex] = value;
+        slots[fieldIndex] = value;
     };
+}
+
+/** A type whose fields are kept as numbers in `$values` — unless `.optional()`, which reads `undefined` while unset. */
+export function isNumberType(type: DefinitionType): boolean {
+    return (typeof type === "string") ? PRIMITIVE_TYPEOF[type] === "number" : isQuantizedType(type);
 }
 
 export function getPropertyDescriptor(
@@ -586,24 +640,33 @@ export function getPropertyDescriptor(
     type: DefinitionType,
     complexTypeKlass: TypeDefinition | false,
     keyType?: MapKeyType,
-) {
+    optional: boolean = false,
+): FieldAccessor {
+    const numberField = !complexTypeKlass && !optional && isNumberType(type);
     let setter: (this: Schema, value: any) => void;
     if (complexTypeKlass) {
         setter = makeCollectionSetter(fieldName, fieldIndex, type, complexTypeKlass, keyType);
     } else if (typeof type === "string") {
-        setter = makePrimitiveSetter(fieldName, fieldIndex, type);
+        setter = !numberField ? makePrimitiveSetter(fieldName, fieldIndex, type)
+            : (fieldIndex < 32) ? makeNumberSetter(fieldName, fieldIndex)
+            : makeGeneralNumberSetter(fieldName, fieldIndex, undefined);
     } else if (isQuantizedType(type)) {
-        setter = makeQuantizedSetter(fieldName, fieldIndex, type.quantized);
+        setter = numberField ? makeGeneralNumberSetter(fieldName, fieldIndex, type.quantized)
+            : makeQuantizedSetter(fieldName, fieldIndex, type.quantized);
     } else {
         setter = makeSchemaRefSetter(fieldName, fieldIndex, type as typeof Schema);
     }
     // Quantized stores the already-snapped float, so the getter is the plain
-    // $values read — the field yields dequant(q) with no per-read math.
+    // array read — the field yields dequant(q) with no per-read math.
     return {
-        get: function (this: Schema) { return this[$values][fieldIndex]; },
+        // off the instance, not its tree: these two loads see only the classes that declare such a field
+        get: numberField
+            ? function (this: Schema) { return this[$values][fieldIndex]; }
+            : function (this: Schema) { return this[$slots][fieldIndex]; },
         set: setter,
         enumerable: true,
         configurable: true,
+        numberField,
     };
 }
 
@@ -1029,7 +1092,15 @@ export function schema<
     if (optionalFields.length > 0) {
         const metadata = (klass as any)[Symbol.metadata] as Metadata;
         for (const fieldName of optionalFields) {
-            metadata[metadata[fieldName]].optional = true;
+            const field = metadata[metadata[fieldName]];
+            field.optional = true;
+            // An optional number reads `undefined` while unset: it takes the
+            // `$slots` accessor in place of the number one `setFields` installed.
+            if (!field.deprecated && isNumberType(field.type)) {
+                const accessor = getPropertyDescriptor(fieldName, field.index, field.type, false, undefined, true);
+                metadata[$descriptors][fieldName] = accessor;
+                Object.defineProperty(klass.prototype, fieldName, accessor);
+            }
         }
     }
 

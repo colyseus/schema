@@ -1,12 +1,12 @@
 import { ARRAY_OP, KEYED_OP, KEYED_OP_CODE, KIND_ARRAY, KIND_MAP, KIND_SCHEMA, OPERATION, REF_HAS_BODY, REF_HAS_TYPE } from "../encoding/spec.js";
 import type { Iterator } from "../encoding/decode.js";
-import { encode } from "../encoding/encode.js";
-import { uvarint, writeMask64, writeString, endChunk } from "../encoding/varint.js";
+import { encode, float32, float64, int8, int16, int32, int64, uint64 } from "../encoding/encode.js";
+import { uvarint, writeMask64, writeStoredNumber, writeString, endChunk } from "../encoding/varint.js";
 import { $elements, $childType, $getByIndex, $keyType } from "../types/symbols.js";
 import { Metadata } from "../Metadata.js";
-import { isQuantizedType, makeQuantizedEncoder } from "../types/quantize.js";
-import { IS_FILTERED, type ChangeTree, refTreeOf, refIdOf, viewTreeOf } from "./ChangeTree.js";
-import type { EncodeDescriptor } from "./EncodeDescriptor.js";
+import { isQuantizedType, makeQuantizedEncoder, quantize, type QuantizeDescriptor } from "../types/quantize.js";
+import { HAS_OPS, IS_FILTERED, type ChangeTree, refTreeOf, refIdOf, viewTreeOf } from "./ChangeTree.js";
+import { ACCESS_DIRECT, ACCESS_NUMBER, ACCESS_SLOT, NUM_DYNAMIC, NUM_FLOAT32, NUM_FLOAT64, NUM_INT8, NUM_INT16, NUM_INT32, NUM_INT64, NUM_QUANTIZED, NUM_UINT64, fieldOf, hasNumber, type EncodeDescriptor } from "./EncodeDescriptor.js";
 import type { StateView } from "./StateView.js";
 import { SNAPSHOT } from "./StateView.js";
 import type { TypeContext } from "../types/TypeContext.js";
@@ -66,8 +66,9 @@ export interface Frame {
     tree: ChangeTree;
     ref: any;
     refTarget: any;
-    /** `ref[$values]` — read once per tree, not per field (undefined on collections). */
-    values: any[];
+    /** `ref[$values]` / `ref[$slots]` — read once per tree, not per field (undefined on collections). */
+    values: number[];
+    slots: any[];
     desc: EncodeDescriptor;
     kind: number;
     treeIsFiltered: boolean;
@@ -88,7 +89,7 @@ export interface Frame {
     identityMode: boolean;
     /** Position of the chunk's reserved length byte; -1 while no chunk is open. */
     lenPos: number;
-    // body scratch: mask bits + the values (and map keys) that passed the gate
+    // body scratch: a Schema body's mask bits; a collection body's values (and map keys) that passed the gate
     maskLow: number;
     maskHigh: number;
     vals: any[];
@@ -97,7 +98,7 @@ export interface Frame {
     strs: any[];
     /**
      * High-water marks of `vals` / `strs` since the last `releaseFrames`:
-     * every body writer raises them to the entries it filled, so the release
+     * every collection body writer raises them to the entries it filled, so the release
      * clears exactly those (a one-chunk tick touches none and pays nothing).
      * `keys` holds numbers only and is never cleared.
      */
@@ -118,7 +119,7 @@ function newFrame(depth: number): Frame {
     return framePool[depth] = {
         context: undefined!, buffer: undefined!, it: undefined!, capacity: 0, view: undefined, hasView: false,
         emitFiltered: false, mode: MODE_SNAPSHOT, genA: 0, genB: 0, prevRefId: -1,
-        depth, tree: undefined!, ref: undefined, refTarget: undefined, values: undefined!, desc: undefined!, kind: 0,
+        depth, tree: undefined!, ref: undefined, refTarget: undefined, values: undefined!, slots: undefined!, desc: undefined!, kind: 0,
         treeIsFiltered: false, emitMask: 0, filter: undefined, childType: undefined, childEncoder: undefined, keyWriter: undefined,
         isSchemaChild: false, identityMode: false,
         lenPos: -1, maskLow: 0, maskHigh: 0, vals: [], keys: [], strs: [], valsLen: 0, strsLen: 0, entryForBody: undefined,
@@ -146,6 +147,7 @@ export function releaseFrames(): void {
         f.ref = undefined;
         f.refTarget = undefined;
         f.values = undefined!;
+        f.slots = undefined!;
         f.entryForBody = undefined;
         // a pooled frame must not keep a reflected class (and its TypeContext) alive
         f.context = undefined!;
@@ -182,7 +184,9 @@ export function enterFrame(f: Frame, tree: ChangeTree): void {
     f.tree = tree;
     f.ref = tree.ref;
     f.refTarget = refTarget;
-    f.values = tree.values!; // the tree's cached `$values` (monomorphic load); undefined on collections
+    // the tree's cached `$values` / `$slots` (monomorphic loads); undefined on collections
+    f.values = tree.values!;
+    f.slots = tree.slots!;
     f.desc = desc;
     f.kind = desc.kind;
     f.treeIsFiltered = treeIsFiltered;
@@ -299,43 +303,26 @@ function closeChunkLong(f: Frame, lenPos: number, flag: number): void {
 // — no per-member length, no per-field op byte (bench/realworld-results.md, x7).
 
 /**
- * Can `tree` be a run member in this pass? Schema, ≤ 8 fields (inline op
- * bytes), no per-class filter function, no stream fields, every dirty field a
- * primitive written with ADD, and — in the shared pass — none of them
- * `@view`-tagged (a filtered tree in the view pass emits all its fields).
+ * Can `tree` be a run member? Every dirty field written with ADD (no
+ * explicit op pending) and one a run can carry — `EncodeDescriptor.runLow`,
+ * which is empty for a collection and for a class no run takes.
  */
-export function runEligible(tree: ChangeTree, _treeIsFiltered: boolean): boolean {
-    if (tree.ops !== undefined || tree.dirtyHigh !== 0) return false;
+export function runEligible(tree: ChangeTree): boolean {
+    if ((tree.flags & HAS_OPS) !== 0 || tree.dirtyHigh !== 0) return false;
     const low = tree.dirtyLow;
-    if (low === 0) return false;
-    const desc = tree.encDescriptor;
-    if (!desc.runnable) return false;
-    if ((low & desc.refTypeBitmask) !== 0) return false;
-    // no `@view`-tagged dirty field: the stock filter passes untagged fields
-    // unconditionally in both passes, tagged ones need the per-view check
-    if ((low & desc.filterBitmask) !== 0) return false;
-    // every dirty op must be ADD (0x80): op bytes are packed 4 per number
-    let bits = low;
-    const ol = tree.opsLow, oh = tree.opsHigh;
-    while (bits !== 0) {
-        const bit = bits & -bits;
-        const index = 31 - Math.clz32(bit);
-        bits ^= bit;
-        if ((((index < 4 ? ol : oh) >>> ((index & 3) << 3)) & 0xFF) !== OPERATION.ADD) return false;
-    }
-    return true;
+    return low !== 0 && (low & ~tree.encDescriptor.runLow) === 0;
 }
 
 /**
  * Same run as `first` (eligible): same class descriptor and the same dirty
- * field set, all ADDs. The same op bytes as `first` settle that without the
- * eligibility loop.
+ * field set, all ADDs — which settles the class- and mask-level checks
+ * `first` passed.
  */
-export function runContinues(first: ChangeTree, next: ChangeTree, treeIsFiltered: boolean): boolean {
+export function runContinues(first: ChangeTree, next: ChangeTree): boolean {
     return next.encDescriptor === first.encDescriptor
         && next.dirtyLow === first.dirtyLow
-        && ((next.opsLow === first.opsLow && next.opsHigh === first.opsHigh && next.ops === undefined && next.dirtyHigh === 0)
-            || runEligible(next, treeIsFiltered));
+        && (next.flags & HAS_OPS) === 0
+        && next.dirtyHigh === 0;
 }
 
 /** Open a run for `first` (frame already entered): header, length byte, typeId, mask, member count. */
@@ -346,7 +333,7 @@ export function openRun(f: Frame, first: ChangeTree, extra: number): void {
     uvarint(f.buffer, typeId!, f.it);
     writeMask64(f.buffer, first.dirtyLow, 0, f.it);
     uvarint(f.buffer, extra, f.it);
-    writeRunValues(f, first.values, first.dirtyLow);
+    writeRunValues(f, first, first.dirtyLow);
 }
 
 /** One more run member: refId delta from the previous member, then its values. */
@@ -355,7 +342,7 @@ export function addRunMember(f: Frame, tree: ChangeTree): void {
     const d = refId - f.prevRefId;
     uvarint(f.buffer, (d < 0) ? (-2 * d - 1) : (2 * d), f.it);
     f.prevRefId = refId;
-    writeRunValues(f, tree.values!, tree.dirtyLow);
+    writeRunValues(f, tree, tree.dirtyLow);
 }
 
 export function endRun(f: Frame): void {
@@ -363,16 +350,66 @@ export function endRun(f: Frame): void {
 }
 
 /** The values of the masked fields in ascending field order, each with its declared primitive writer. */
-function writeRunValues(f: Frame, values: any[], mask: number): void {
+function writeRunValues(f: Frame, tree: ChangeTree, mask: number): void {
     const desc = f.desc;
     const buffer = f.buffer;
     const it = f.it;
+    const values = tree.values!;
+    const slots = tree.slots!;
+    const numLow = desc.numLow;
     while (mask !== 0) {
         const bit = mask & -mask;
         const index = 31 - Math.clz32(bit);
         mask ^= bit;
-        desc.encoders[index]!(buffer, values[index], it);
+        if ((bit & numLow) !== 0) writeNumberField(buffer, it, desc, values, index);
+        else desc.encoders[index]!(buffer, slots[index], it);
     }
+}
+
+/**
+ * Write number field `index` from `values`, with a call of its own per kind
+ * of writer: the value then reaches the writer as the double it is stored
+ * as. Through `desc.encoders[index]` the target varies by field, V8 cannot
+ * inline it, and a fraction passed as an argument is boxed (an allocation
+ * per value written).
+ *
+ * Two functions, so the callers can afford to inline this one: the switch is
+ * four times its size, and inlined at each of their sites it leaves V8 no
+ * budget for the rest of their loop.
+ */
+function writeNumberField(buffer: Uint8Array, it: Iterator, desc: EncodeDescriptor, values: number[], index: number): void {
+    const kind = desc.numKinds[index];
+    if (kind === NUM_DYNAMIC) writeStoredNumber(buffer, values[index], it);
+    else writeTypedNumber(buffer, it, desc, kind, values, index);
+}
+
+function writeTypedNumber(buffer: Uint8Array, it: Iterator, desc: EncodeDescriptor, kind: number, values: number[], index: number): void {
+    const value = values[index];
+    switch (kind) {
+        case NUM_FLOAT32: float32(buffer, value, it); return;
+        case NUM_FLOAT64: float64(buffer, value, it); return;
+        case NUM_INT8: int8(buffer, value, it); return;
+        case NUM_INT16: int16(buffer, value, it); return;
+        case NUM_INT32: int32(buffer, value, it); return;
+        case NUM_INT64: int64(buffer, value, it); return;
+        case NUM_UINT64: uint64(buffer, value, it); return;
+        case NUM_QUANTIZED: {
+            const q: QuantizeDescriptor = desc.types[index].quantized;
+            const steps = quantize(q, value);
+            if (q.bits === 8) int8(buffer, steps, it);
+            else if (q.bits === 16) int16(buffer, steps, it);
+            else int32(buffer, steps, it);
+            return;
+        }
+        default: writeValueOf(desc, index, buffer, value, it);
+    }
+}
+
+/** A primitive field through its own writer — or its type's, on a class built at runtime without pre-baked ones. */
+function writeValueOf(desc: EncodeDescriptor, index: number, buffer: Uint8Array, value: any, it: Iterator): void {
+    const encoderFn = desc.encoders[index];
+    if (encoderFn !== undefined) encoderFn(buffer, value, it);
+    else (encode as any)[desc.types[index]]?.(buffer, value, it);
 }
 
 /** Schema field gate: filter class of the field, then the class filter; the stream pass drops `@unreliable`. */
@@ -414,34 +451,42 @@ export function encodeTreeOps(f: Frame): void {
 
 export function encodeSchemaOps(f: Frame): void {
     const tree = f.tree;
-    const ops = tree.ops;
-    if (ops !== undefined) { encodeSchemaBits(f, tree.dirtyLow, tree.dirtyHigh, ops); return; }
-    // ≤ 8 fields: op bytes packed in opsLow (0–3) / opsHigh (4–7)
-    const ol = tree.opsLow;
-    const oh = tree.opsHigh;
+    if ((tree.flags & HAS_OPS) !== 0 || tree.dirtyHigh !== 0) { encodeSchemaBits(f, tree.dirtyLow, tree.dirtyHigh, tree.ops); return; }
+    // no explicit op, fields below 32: every dirty field is an ADD
     let low = tree.dirtyLow;
     while (low !== 0) {
         const bit = low & -low;
         const index = 31 - Math.clz32(bit);
         low ^= bit;
-        schemaFieldOp(f, index, ((index < 4 ? ol : oh) >>> ((index & 3) << 3)) & 0xFF);
+        schemaFieldOp(f, index, OP_ADD);
     }
 }
 
-/** Dirty-bit walk over an explicit op table (wide Schemas, unreliable recorders); out of line so it only inlines where it runs. */
-export function encodeSchemaBits(f: Frame, low: number, high: number, ops: Uint8Array): void {
+/**
+ * Dirty-bit walk over an op table, where a zero byte (or no table) is an ADD
+ * — Schemas with explicit ops or fields from index 32 up, unreliable
+ * recorders. Out of line so it only inlines where it runs.
+ */
+export function encodeSchemaBits(f: Frame, low: number, high: number, ops: Uint8Array | undefined): void {
     while (low !== 0) {
         const bit = low & -low;
         const index = 31 - Math.clz32(bit);
         low ^= bit;
-        schemaFieldOp(f, index, ops[index]);
+        schemaFieldOp(f, index, opOrAdd(ops, index));
     }
     while (high !== 0) {
         const bit = high & -high;
         const index = 63 - Math.clz32(bit);
         high ^= bit;
-        schemaFieldOp(f, index, ops[index]);
+        schemaFieldOp(f, index, opOrAdd(ops, index));
     }
+}
+
+/** The op a dirty Schema field carries: its explicit byte in `ops` (if the tree has any), else ADD — see `ChangeTree.ops`. */
+function opOrAdd(ops: Uint8Array | undefined, index: number): number {
+    if (ops === undefined) return OP_ADD;
+    const op = ops[index];
+    return (op !== 0) ? op : OP_ADD;
 }
 
 function schemaFieldOp(f: Frame, index: number, op: number): void {
@@ -669,14 +714,9 @@ function emitArraySnapshotChunk(f: Frame): void {
     log.snapRev = log.rev; // a client now holds this revision: entries at or below it are final
 }
 
-/** Op byte recorded for Schema field `index` (same storage rule as `ChangeTree._opAt`). */
+/** Pending op of DIRTY Schema field `index`: its explicit byte, else ADD (see `ChangeTree.ops`). */
 function schemaOpAt(tree: ChangeTree, index: number): number {
-    const ops = tree.ops;
-    if (ops !== undefined) return ops[index];
-    const shift = (index & 3) << 3;
-    return (index < 4)
-        ? (tree.opsLow >>> shift) & 0xFF
-        : (tree.opsHigh >>> shift) & 0xFF;
+    return opOrAdd((tree.flags & HAS_OPS) !== 0 ? tree.ops : undefined, index);
 }
 
 // ── field emission ───────────────────────────────────────────────────────
@@ -710,8 +750,13 @@ export function emitLiveChunk(f: Frame, forEachLiveWithCtx: (tree: ChangeTree, c
     }
 }
 
-function readSchemaValue(f: Frame, index: number): any {
-    return f.values[index] ?? f.ref[f.desc.names[index]]; // named fallback: manual fields skip $values
+/**
+ * Field `index` of the frame's Schema, which is not a number kept in
+ * `values` (`access`: its kind): its slot, or what `fieldOf` reads where the
+ * class keeps it elsewhere (`{ manual: true }`, an accessor override).
+ */
+function readSlot(f: Frame, access: number, index: number): any {
+    return (access === ACCESS_DIRECT || access === ACCESS_SLOT) ? f.slots[index] : fieldOf(f.desc, f.ref, f.tree, index);
 }
 
 function emitSchemaOp(f: Frame, index: number, op: OPERATION): void {
@@ -721,11 +766,15 @@ function emitSchemaOp(f: Frame, index: number, op: OPERATION): void {
     if (h < 0x80) buffer[it.offset++] = h;
     else uvarint(buffer, h, it);
     if (op === OP_DELETE) return;
-    const value = readSchemaValue(f, index);
-    // One call site for every primitive writer (megamorphic on a mixed-type
-    // schema); the pre-resolved function slot beat direct `number` / `string`
+    const desc = f.desc;
+    const access = desc.access[index];
+    // (an op with the ADD bit: a number field holds a value, no presence check)
+    if (access === ACCESS_NUMBER) { writeNumberField(buffer, it, desc, f.values, index); return; }
+    const value = readSlot(f, access, index);
+    // One call site for every other primitive writer (megamorphic on a
+    // mixed-type schema); the pre-resolved function slot beat direct `string`
     // calls behind type-name compares (bench/realworld-results.md, x4).
-    const encoderFn = f.desc.encoders[index];
+    const encoderFn = desc.encoders[index];
     if (encoderFn !== undefined) encoderFn(buffer, value, it); // primitive fast path stays inline
     else writeSchemaRef(f, index, value, op);
 }
@@ -817,6 +866,7 @@ function entryIsAllAdd(entry: Map<number | ChangeTree, OPERATION>): boolean {
  */
 function recorderIsPureAdd(f: Frame, tree: ChangeTree): boolean {
     if (tree._isSchema) {
+        if ((tree.flags & HAS_OPS) === 0) return true; // nothing explicit: every dirty field is an ADD
         for (let low = tree.dirtyLow; low !== 0; low &= low - 1) {
             if (schemaOpAt(tree, 31 - Math.clz32(low & -low)) !== OPERATION.ADD) return false;
         }
@@ -916,11 +966,7 @@ function writeSchemaBodyEntry(f: Frame, entry: Map<number | ChangeTree, OPERATIO
     f.maskLow = 0;
     f.maskHigh = 0;
     for (const key of entry.keys()) {
-        if (typeof key !== "number") continue;
-        const value = readSchemaValue(f, key);
-        if (value === undefined || value === null) continue;
-        maskAdd(f, key);
-        f.vals[key] = value;
+        if (typeof key === "number" && schemaFieldIsSet(f, key)) maskAdd(f, key);
     }
     writeSchemaMaskAndValues(f);
 }
@@ -964,50 +1010,93 @@ function maskAdd(f: Frame, index: number): void {
     else f.maskHigh = (f.maskHigh | (1 << (index - 32))) >>> 0;
 }
 
+/** The body: its mask, then each masked field off the instance's arrays. */
 function writeSchemaMaskAndValues(f: Frame): void {
-    writeMask64(f.buffer, f.maskLow, f.maskHigh, f.it);
-    // `vals` is indexed by field here: the mask's highest bit bounds what was written
-    noteScratch(f, (f.maskHigh !== 0) ? 64 : 32 - Math.clz32(f.maskLow), false);
+    const buffer = f.buffer;
+    const it = f.it;
+    writeMask64(buffer, f.maskLow, f.maskHigh, it);
     const desc = f.desc;
+    const numLow = desc.numLow;
+    const slotLow = desc.slotLow;
+    const values = f.values;
+    const slots = f.slots;
     let low = f.maskLow;
     while (low !== 0) {
         const bit = low & -low;
         const index = 31 - Math.clz32(bit);
         low ^= bit;
-        writeValue(f, desc.types[index], desc.encoders[index], f.vals[index], true);
+        if ((bit & numLow) !== 0) writeNumberField(buffer, it, desc, values, index);
+        else writeValue(f, desc.types[index], desc.encoders[index], (bit & slotLow) !== 0 ? slots[index] : fieldOf(desc, f.ref, f.tree, index), true);
     }
-    let high = f.maskHigh;
-    while (high !== 0) {
-        const bit = high & -high;
-        const index = 31 - Math.clz32(bit) + 32;
-        high ^= bit;
-        writeValue(f, desc.types[index], desc.encoders[index], f.vals[index], true);
+    if (f.maskHigh !== 0) writeHighValues(f);
+}
+
+/** Fields 32–63 of a body; out of line so it costs inlining budget only where a class is that wide. */
+function writeHighValues(f: Frame): void {
+    const desc = f.desc;
+    for (let high = f.maskHigh; high !== 0; high &= high - 1) {
+        const index = 63 - Math.clz32(high & -high);
+        const access = desc.access[index];
+        if (access === ACCESS_NUMBER) writeNumberField(f.buffer, f.it, desc, f.values, index);
+        else writeValue(f, desc.types[index], desc.encoders[index], readSlot(f, access, index), true);
     }
+}
+
+/** Add field `index` to the body's mask if it holds a value and passes this pass's gate. */
+function maskField(f: Frame, index: number): void {
+    if (schemaFieldIsSet(f, index) && schemaFieldPasses(f, index)) maskAdd(f, index);
+}
+
+/** Does field `index` of the frame's Schema hold a value? */
+function schemaFieldIsSet(f: Frame, index: number): boolean {
+    const access = f.desc.access[index];
+    if (access === ACCESS_NUMBER) return hasNumber(f.tree, index);
+    const value = readSlot(f, access, index);
+    return value !== undefined && value !== null;
 }
 
 /** Live-structure body: every populated, non-skipped field passing this pass's gate (the `forEachLive` rule). */
 function writeSchemaBodyLive(f: Frame): void {
-    const live = f.desc.liveIndexes;
-    f.maskLow = 0;
+    const desc = f.desc;
+    f.maskLow = gateLow(f, setLow(f, desc.liveLow & f.emitMask));
     f.maskHigh = 0;
-    for (let k = 0; k < live.length; k++) {
-        const i = live[k];
-        const value = readSchemaValue(f, i);
-        if (value === undefined || value === null) continue;
-        if (!schemaFieldPasses(f, i)) continue;
-        maskAdd(f, i);
-        f.vals[i] = value;
-    }
+    const high = desc.liveHigh;
+    for (let k = 0; k < high.length; k++) maskField(f, high[k]);
     writeSchemaMaskAndValues(f);
 }
 
+/** The fields of `low` (bits: fields below 32) that hold a value — the numbers by their presence bits, all at once. */
+function setLow(f: Frame, low: number): number {
+    const desc = f.desc;
+    const slotLow = desc.slotLow;
+    const slots = f.slots;
+    let mask = f.tree.hasLow & desc.numLow & low;
+    for (let rest = low & ~desc.numLow; rest !== 0; rest &= rest - 1) {
+        const bit = rest & -rest;
+        const index = 31 - Math.clz32(bit);
+        const value = (bit & slotLow) !== 0 ? slots[index] : fieldOf(desc, f.ref, f.tree, index);
+        if (value !== undefined && value !== null) mask |= bit;
+    }
+    return mask;
+}
+
+/** The fields of `low` (below 32) that pass this pass's gate — `emitMask` alone, for most classes and passes. */
+function gateLow(f: Frame, low: number): number {
+    low = (low & f.emitMask) >>> 0;
+    return (f.filter === undefined && f.mode !== MODE_STREAM) ? low : gateLowEach(f, low);
+}
+
+/** {@link gateLow} for the passes that ask about each field: a class with its own filter, the stream pass. */
+function gateLowEach(f: Frame, low: number): number {
+    for (let rest = low; rest !== 0; rest &= rest - 1) {
+        const bit = rest & -rest;
+        if (!schemaFieldPasses(f, 31 - Math.clz32(bit))) low = (low ^ bit) >>> 0;
+    }
+    return low;
+}
+
 function recorderMaskField(f: Frame, index: number): void {
-    if ((schemaOpAt(f.tree, index) & OPERATION.ADD) !== OPERATION.ADD) return;
-    const value = readSchemaValue(f, index);
-    if (value === undefined || value === null) return;
-    if (!schemaFieldPasses(f, index)) return;
-    maskAdd(f, index);
-    f.vals[index] = value;
+    if ((schemaOpAt(f.tree, index) & OPERATION.ADD) === OPERATION.ADD) maskField(f, index);
 }
 
 /** Recorder-sourced body (fresh instance in a patch): ADD-bit fields with a value. */
@@ -1190,8 +1279,8 @@ export function emitViewEntry(f: Frame, entry: Map<number | ChangeTree, OPERATIO
     for (const [key, op] of entry) {
         if (typeof key !== "number" || key === SNAPSHOT) continue; // identity keys only exist under array parents
         if (snapshot && op !== OPERATION.DELETE && fullSyncPasses(f, key)) continue; // the live chunk carried it
-        const value = (f.kind === KIND_SCHEMA) ? readSchemaValue(f, key) : refTarget[$getByIndex](key);
-        const operation = (value !== undefined && value !== null && op) || OPERATION.DELETE;
+        const isSet = (f.kind === KIND_SCHEMA) ? schemaFieldIsSet(f, key) : refTarget[$getByIndex](key) != null;
+        const operation = (isSet && op) || OPERATION.DELETE;
         if (f.lenPos === -1) openChunk(f);
         if (f.kind === KIND_SCHEMA) emitSchemaOp(f, key, operation);
         else emitKeyedOp(f, key, operation);

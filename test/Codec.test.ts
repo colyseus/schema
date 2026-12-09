@@ -135,7 +135,7 @@ describe("Codec (chunks, bodies, robustness)", () => {
         const client = createClientWithView(state);
         encodeMultiple(encoder, state, [client]);
         assert.strictEqual((client.state.wide as any).f34, 34);
-        assert.strictEqual((client.state.wide as any).f35, undefined);
+        assert.strictEqual((client.state.wide as any).toJSON().f35, undefined);
 
         client.view.add(state.wide);
         encodeMultiple(encoder, state, [client]);

@@ -9,7 +9,7 @@ import { getType } from "../types/registry.js";
 import { readerOf } from "../types/quantize.js";
 import { resyncMarkPresent, resyncRecordVisit, resyncTouchEntry } from "./Resync.js";
 import type { Decoder } from "./Decoder.js";
-import { ACCESS_DEPRECATED, ACCESS_DIRECT, ACCESS_VALUES, descriptorOf, type EncodeDescriptor } from "../encoder/EncodeDescriptor.js";
+import { ACCESS_DEPRECATED, ACCESS_DIRECT, ACCESS_NUMBER, ACCESS_SLOT, descriptorOf, dropNumber, hasNumber, markNumber, valueIfSet, type EncodeDescriptor, type FieldStore } from "../encoder/EncodeDescriptor.js";
 
 export interface DataChange<T = any, F = string> {
     ref: IRef,
@@ -274,7 +274,7 @@ function decodeBody(d: Decoder, value: any, bytes: Uint8Array, it: Iterator): vo
     const ri: RefInfo = (tree.decodeInfo !== undefined) ? tree.decodeInfo : refInfoOf(value);
     const kind = ri.kind;
     const changes = d.gated ? d.changesFor(refId, tree.decodeGen) : d.batch;
-    if (kind === KIND_SCHEMA) decodeSchemaBody(d, bytes, it, value, refId, changes, ri.info!, tree.values);
+    if (kind === KIND_SCHEMA) decodeSchemaBody(d, bytes, it, value, refId, changes, ri.info!, tree);
     else if (kind === KIND_ARRAY) decodeArrayBody(d, bytes, it, value, refId, changes, ri);
     else decodeKeyValueBody(d, bytes, it, value, refId, changes, kind === KIND_MAP, ri);
     d.currentRefId = saved;
@@ -283,24 +283,51 @@ function decodeBody(d: Decoder, value: any, bytes: Uint8Array, it: Iterator): vo
 // ── Schema ──────────────────────────────────────────────────────────────
 
 /**
- * A primitive slot behind the library's accessor (`ACCESS_DIRECT`, tested by
- * the caller), read and written in `values` without the megamorphic
- * `ref[name]` access. Every other slot takes {@link decodeSlot}: callers
- * branch themselves so this stays small enough for V8 to inline into their
+ * A number slot behind the library's accessor (`ACCESS_NUMBER`, tested by
+ * the caller): stored in the instance's `$values`, with its presence bit on
+ * the tree. A field that held no value reports `previousValue: undefined`,
+ * so the first `0` it receives is still a change.
+ */
+function decodeNumberSlot(
+    bytes: Uint8Array, it: Iterator, ref: any, refId: number,
+    info: EncodeDescriptor, store: FieldStore, index: number, op: OPERATION, changes: DataChange[] | null,
+): void {
+    const values = store.values!;
+    // (nobody listening: no previous value to tell)
+    const previousValue = (changes !== null && hasNumber(store, index)) ? values[index] : undefined;
+    let value: number | undefined;
+    if (op === OPERATION.DELETE) {
+        value = undefined;
+        dropNumber(store, index);
+    } else {
+        value = info.readers[index]!(bytes, it);
+        values[index] = value!;
+        markNumber(store, index);
+    }
+    if (changes !== null && previousValue !== value) {
+        changes.push({ ref, refId, op, field: info.names[index], value, previousValue });
+    }
+}
+
+/**
+ * Any other primitive slot behind the library's accessor (`ACCESS_DIRECT`,
+ * tested by the caller), read and written in `slots` without the megamorphic
+ * `ref[name]` access. Every remaining slot takes {@link decodeSlot}: callers
+ * branch themselves so these stay small enough for V8 to inline into their
  * loops (a shared dispatcher grows past the inlining budget).
  */
 function decodeDirectSlot(
     bytes: Uint8Array, it: Iterator, ref: any, refId: number,
-    info: EncodeDescriptor, values: any[], index: number, op: OPERATION, changes: DataChange[] | null,
+    info: EncodeDescriptor, slots: any[], index: number, op: OPERATION, changes: DataChange[] | null,
 ): void {
-    const previousValue = values[index];
+    const previousValue = slots[index];
     let value: any;
     if (op === OPERATION.DELETE) {
         value = undefined;
-        values[index] = undefined;
+        slots[index] = undefined;
     } else {
         value = info.readers[index]!(bytes, it);
-        if (value !== null && value !== undefined) values[index] = value;
+        if (value !== null && value !== undefined) slots[index] = value;
     }
     if (previousValue !== value) {
         changes?.push({ ref, refId, op, field: info.names[index], value, previousValue });
@@ -308,9 +335,9 @@ function decodeDirectSlot(
 }
 
 /**
- * Any slot but {@link decodeDirectSlot}'s: refs (in `values` under
- * `ACCESS_VALUES`), `ACCESS_NAMED` fields (`ref[name]`) and
- * `ACCESS_DEPRECATED` ones (read and dropped).
+ * Any slot but those two: refs (in `slots` under `ACCESS_SLOT`),
+ * `ACCESS_NAMED` fields (`ref[name]`) and `ACCESS_DEPRECATED` ones (read and
+ * dropped).
  */
 function decodeSlot(
     d: Decoder, bytes: Uint8Array, it: Iterator, ref: any, refId: number,
@@ -318,8 +345,9 @@ function decodeSlot(
 ): void {
     const access = info.access[index];
     const isDeprecated = access === ACCESS_DEPRECATED;
-    const inValues = access === ACCESS_VALUES;
-    const previousValue = isDeprecated ? undefined : inValues ? values[index] : ref[name];
+    const inValues = access === ACCESS_SLOT;
+    // (`ACCESS_NAMED`: through the accessor — where it overrides a number field, one that holds no value is `undefined` here too)
+    const previousValue = isDeprecated ? undefined : inValues ? values[index] : valueIfSet(ref, name);
     let value: any;
 
     if ((op & OPERATION.DELETE) === OPERATION.DELETE) {
@@ -420,31 +448,37 @@ export function decodeRun(d: Decoder, bytes: Uint8Array, it: Iterator, end: numb
         d.currentRefId = id;
         const tree: any = treeOfDecoded(ref);
         if (tree.decodeInfo === undefined) refInfoOf(ref); // relay guard (the class's info is `info`)
-        const values = tree.values;
+        const slots = tree.slots;
         const changes = gated ? d.changesFor(id, tree.decodeGen) : batch;
         while (m !== 0) {
             const bit = m & -m;
             const index = 31 - Math.clz32(bit);
             m ^= bit;
             if (info.readers[index] === undefined) throw new ChunkMismatch();
-            if (info.access[index] === ACCESS_DIRECT) decodeDirectSlot(bytes, it, ref, id, info, values, index, OPERATION.ADD, changes);
-            else decodeSlot(d, bytes, it, ref, id, info, values, index, nameAt(info, index, ref), OPERATION.ADD, changes);
+            const access = info.access[index];
+            if (access === ACCESS_NUMBER) decodeNumberSlot(bytes, it, ref, id, info, tree, index, OPERATION.ADD, changes);
+            else if (access === ACCESS_DIRECT) decodeDirectSlot(bytes, it, ref, id, info, slots, index, OPERATION.ADD, changes);
+            else decodeSlot(d, bytes, it, ref, id, info, slots, index, nameAt(info, index, ref), OPERATION.ADD, changes);
         }
     }
     return id;
 }
 
-export function decodeSchemaOps(d: Decoder, bytes: Uint8Array, it: Iterator, end: number, ref: any, refId: number, changes: DataChange[] | null, info: EncodeDescriptor, values: any[]): void {
+/** `store`: the ref's tree (its `$values` / `$slots` arrays and number-presence bits). */
+export function decodeSchemaOps(d: Decoder, bytes: Uint8Array, it: Iterator, end: number, ref: any, refId: number, changes: DataChange[] | null, info: EncodeDescriptor, store: FieldStore): void {
+    const slots = store.slots!;
     while (it.offset < end) {
         const h = readUvarint(bytes, it);
         const index = h >>> 2;
         const op = ((h & 3) << 6) as OPERATION;
-        if (info.access[index] === ACCESS_DIRECT) decodeDirectSlot(bytes, it, ref, refId, info, values, index, op, changes);
-        else decodeSlot(d, bytes, it, ref, refId, info, values, index, nameAt(info, index, ref), op, changes);
+        const access = info.access[index];
+        if (access === ACCESS_NUMBER) decodeNumberSlot(bytes, it, ref, refId, info, store, index, op, changes);
+        else if (access === ACCESS_DIRECT) decodeDirectSlot(bytes, it, ref, refId, info, slots, index, op, changes);
+        else decodeSlot(d, bytes, it, ref, refId, info, slots, index, nameAt(info, index, ref), op, changes);
     }
 }
 
-function decodeSchemaBody(d: Decoder, bytes: Uint8Array, it: Iterator, ref: any, refId: number, changes: DataChange[] | null, info: EncodeDescriptor, values: any[]): void {
+function decodeSchemaBody(d: Decoder, bytes: Uint8Array, it: Iterator, ref: any, refId: number, changes: DataChange[] | null, info: EncodeDescriptor, store: FieldStore): void {
     // whole mask first (values follow it), 7 bits per group, ≤ 64 fields
     let low = 0, high = 0, group = 0;
     for (;;) {
@@ -460,17 +494,20 @@ function decodeSchemaBody(d: Decoder, bytes: Uint8Array, it: Iterator, ref: any,
         if ((b & 0x80) === 0 || ++group > 9 || it.offset >= bytes.byteLength) break;
     }
 
-    decodeMaskedFields(d, bytes, it, ref, refId, info, values, low, 0, changes);
-    decodeMaskedFields(d, bytes, it, ref, refId, info, values, high, 32, changes);
+    decodeMaskedFields(d, bytes, it, ref, refId, info, store, low, 0, changes);
+    decodeMaskedFields(d, bytes, it, ref, refId, info, store, high, 32, changes);
 }
 
-function decodeMaskedFields(d: Decoder, bytes: Uint8Array, it: Iterator, ref: any, refId: number, info: EncodeDescriptor, values: any[], mask: number, base: number, changes: DataChange[] | null): void {
+function decodeMaskedFields(d: Decoder, bytes: Uint8Array, it: Iterator, ref: any, refId: number, info: EncodeDescriptor, store: FieldStore, mask: number, base: number, changes: DataChange[] | null): void {
+    const slots = store.slots!;
     while (mask !== 0) {
         const bit = mask & -mask;
         const index = base + 31 - Math.clz32(bit);
         mask ^= bit;
-        if (info.access[index] === ACCESS_DIRECT) decodeDirectSlot(bytes, it, ref, refId, info, values, index, OPERATION.ADD, changes);
-        else decodeSlot(d, bytes, it, ref, refId, info, values, index, nameAt(info, index, ref), OPERATION.ADD, changes);
+        const access = info.access[index];
+        if (access === ACCESS_NUMBER) decodeNumberSlot(bytes, it, ref, refId, info, store, index, OPERATION.ADD, changes);
+        else if (access === ACCESS_DIRECT) decodeDirectSlot(bytes, it, ref, refId, info, slots, index, OPERATION.ADD, changes);
+        else decodeSlot(d, bytes, it, ref, refId, info, slots, index, nameAt(info, index, ref), OPERATION.ADD, changes);
     }
 }
 

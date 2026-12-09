@@ -340,9 +340,8 @@ export class StateView {
         const fields = desc.viewInheritFields ??= viewInheritFieldsOf(tree);
         if (fields.length === 0) return;
         const ref = tree.ref;
-        const values = tree.values;
         for (let i = 0; i < fields.length; i++) {
-            const child = viewTreeOf(fieldOf(desc, ref, values, fields[i]));
+            const child = viewTreeOf(fieldOf(desc, ref, tree, fields[i]));
             if (child !== undefined) this.markVisible(child);
         }
     }
@@ -426,7 +425,7 @@ export class StateView {
         const arr = tree.aux?.openViews?.[index];
         const slot = this._slot;
         if (arr === undefined || slot >= arr.length || (arr[slot] & this._bit) === 0) return false;
-        const child = viewTreeOf(fieldOf(tree.encDescriptor, tree.ref, tree.values, index));
+        const child = viewTreeOf(fieldOf(tree.encDescriptor, tree.ref, tree, index));
         return child !== undefined && this.isVisible(child);
     }
 
@@ -1390,7 +1389,7 @@ export class StateView {
         const wasPendingAdd = changes.get(index) === OPERATION.ADD;
         changes.set(index, OPERATION.DELETE);
 
-        const value = fieldOf(changeTree.encDescriptor, changeTree.ref, changeTree.values, index);
+        const value = fieldOf(changeTree.encDescriptor, changeTree.ref, changeTree, index);
         const valueTree: ChangeTree = viewTreeOf(value);
         if (valueTree) {
             this._hide(valueTree);

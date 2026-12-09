@@ -1014,7 +1014,7 @@ class RunSlots {
         const low = tree.dirtyLow;
         for (let s = 0; s < this.open; s++) {
             if (this.desc[s] === desc && this.low[s] === low) {
-                return runContinues(this.items[s][0], tree, false) ? s : -1;
+                return runContinues(this.items[s][0], tree) ? s : -1;
             }
         }
         return -1;
@@ -1093,11 +1093,11 @@ function viewRun(f: Frame, trees: ChangeTree[], seq: number[], s: number, seqLen
         const low = tree.dirtyLow;
         // (the caller's peek only ran while no slot was open)
         if (!peekShapeSeq(trees, seq, s + 1, seqLen, desc, low)) return -1;
-        if (!runEligible(tree, true) || f.context.getTypeId(tree.ref.constructor) === undefined) return -1;
+        if (!runEligible(tree) || f.context.getTypeId(tree.ref.constructor) === undefined) return -1;
         let n = 0;
         while (s + 1 + n < seqLen) {
             const next = trees[seq[s + 1 + n]];
-            if (!next.isFiltered || !runContinues(tree, next, true)) break;
+            if (!next.isFiltered || !runContinues(tree, next)) break;
             n++;
         }
         if (n > 0 && !peekShapeSeq(trees, seq, s + 1 + n, seqLen, desc, low)) {
@@ -1156,9 +1156,9 @@ function encodeQueue(f: Frame, queue: ChangeTreeList, skipped: ChangeTree[] | un
             const desc = tree.encDescriptor;
             const low = tree.dirtyLow;
             // (`node !== undefined`: a lone or last tree skips even the call)
-            if (node !== undefined && peekShape(node, desc, low) && runEligible(tree, false) && f.context.getTypeId(tree.ref.constructor) !== undefined) {
+            if (node !== undefined && peekShape(node, desc, low) && runEligible(tree) && f.context.getTypeId(tree.ref.constructor) !== undefined) {
                 let n = 0;
-                while (node !== undefined && node.changeTree._fullSyncGen !== f.genB && (node.changeTree.flags & IS_FILTERED) === 0 && runContinues(tree, node.changeTree, false)) {
+                while (node !== undefined && node.changeTree._fullSyncGen !== f.genB && (node.changeTree.flags & IS_FILTERED) === 0 && runContinues(tree, node.changeTree)) {
                     n++;
                     node = node.next;
                 }

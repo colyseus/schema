@@ -1,6 +1,6 @@
 import * as assert from "assert";
 import { Schema, type, view, MapSchema, Callbacks } from "../src";
-import { createInstanceFromReflection, createClientWithView, encodeMultiple, getDecoder, getEncoder } from "./Schema";
+import { chunksOf, createInstanceFromReflection, createClientWithView, encodeMultiple, getDecoder, getEncoder, tick } from "./Schema";
 
 /**
  * Same-shape runs (SPEC.md "Message and chunks"): dirty Schemas of one class
@@ -32,31 +32,6 @@ class State extends Schema {
     @type({ map: Other }) others = new MapSchema<Other>();
     @type(Child) child: Child;
     @type("number") tick: number;
-}
-
-function readUvarint(bytes: Uint8Array, it: { offset: number }): number {
-    let result = 0, shift = 0, b: number;
-    do { b = bytes[it.offset++]; result += (b & 0x7f) * 2 ** shift; shift += 7; } while (b & 0x80);
-    return result;
-}
-
-/** Walk a message: `[{ refId, run, len }]` (headers decoded like the Decoder does). */
-function chunksOf(bytes: Uint8Array) {
-    const it = { offset: 0 };
-    const out: Array<{ refId: number, run: boolean, len: number }> = [];
-    let prev = -1;
-    while (it.offset < bytes.byteLength) {
-        const h = readUvarint(bytes, it);
-        let refId: number;
-        if (h % 2 === 1) refId = (h - 1) / 2;
-        else { const z = h / 2; refId = prev + ((z % 2 === 1) ? -((z + 1) / 2) : z / 2); }
-        prev = refId;
-        const l = readUvarint(bytes, it);
-        const len = (l - (l % 2)) / 2;
-        out.push({ refId, run: l % 2 === 1, len });
-        it.offset += len;
-    }
-    return out;
 }
 
 function populate(state: State, n: number) {
@@ -406,5 +381,37 @@ describe("same-shape runs", () => {
         for (const i of [1, 3, 4, 6]) {
             assert.deepStrictEqual(client.state.units.get(`u${i}`).toJSON(), units[i].toJSON());
         }
+    });
+
+    // A `{ manual: true }` field is the application's own property: the
+    // instance's arrays do not hold it, so a run (which writes straight from
+    // them) must leave such a class to per-instance chunks.
+    it("a class with a { manual: true } field keeps per-instance chunks, and its values arrive", () => {
+        class Marker extends Schema {
+            @type("number") x: number;
+            @type("string", { manual: true }) note: string;
+        }
+        class Markers extends Schema {
+            @type({ map: Marker }) all = new MapSchema<Marker>();
+        }
+        const state = new Markers();
+        const encoder = getEncoder(state);
+        const decoded = new Markers();
+        const decoder = getDecoder(decoded);
+        for (let i = 0; i < 4; i++) state.all.set(`m${i}`, new Marker().assign({ x: i }));
+        tick(encoder, decoder);
+
+        state.all.forEach((marker, key) => {
+            marker.x += 0.5;
+            marker.note = `note of ${key}`;
+            marker.setDirty("note");
+        });
+        const bytes = tick(encoder, decoder);
+
+        assert.deepStrictEqual(chunksOf(bytes).map((chunk) => chunk.run), [false, false, false, false]);
+        state.all.forEach((marker, key) => {
+            assert.strictEqual(decoded.all.get(key)!.note, `note of ${key}`);
+            assert.strictEqual(decoded.all.get(key)!.x, marker.x);
+        });
     });
 });

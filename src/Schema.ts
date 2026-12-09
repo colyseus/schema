@@ -1,11 +1,11 @@
 import { OPERATION } from './encoding/spec.js';
-import { descriptorOf, fieldOf } from './encoder/EncodeDescriptor.js';
+import { descriptorOf, fieldOf, isUnsetNumber, valueIfSet } from './encoder/EncodeDescriptor.js';
 import { DEFAULT_VIEW_TAG, type DefinitionType } from "./annotations.js";
 
 import { AssignableProps, NonFunctionPropNames, ToJSON } from './types/HelperTypes.js';
 
 import { ChangeTree, createUntrackedChangeTree, createTree, IRef, Ref, stampTree, treeOf, defineRefAccessors, setTree, peekTree, refTreeOf, refIdOf } from './encoder/ChangeTree.js';
-import { $changes, $deleteByIndex, $filter, $getByIndex, $refId, $reset, $schemaBase, $track, $values } from './types/symbols.js';
+import { $changes, $deleteByIndex, $filter, $getByIndex, $refId, $reset, $schemaBase, $slots, $track, $values } from './types/symbols.js';
 import { StateView } from './encoder/StateView.js';
 
 import type { Decoder } from './decoder/Decoder.js';
@@ -22,7 +22,13 @@ export class Schema<C = any> implements IRef {
     /** Prototype accessors over the private tree slot — see `defineRefAccessors`. */
     declare [$changes]: ChangeTree;
     declare [$refId]?: number;
-    [$values]: any[];
+    /**
+     * The number fields and every other field, by field index — see
+     * `$values` / `$slots`. An instance has each only when its class declares
+     * such a field, and they are one array where it declares few numbers.
+     */
+    declare [$values]: number[];
+    declare [$slots]: any[];
 
     /**
      * Initialize change tracking on this instance.
@@ -43,7 +49,6 @@ export class Schema<C = any> implements IRef {
         if (!($changes in instance)) { defineRefAccessors(Object.getPrototypeOf(instance)); }
         const existing: any = peekTree(instance);
         if (existing === undefined) {
-            instance[$values] = undefined;
             stampTree(instance, createTree(instance)); // no slot yet: skips `setTree`'s second brand check
             return;
         }
@@ -51,32 +56,29 @@ export class Schema<C = any> implements IRef {
         // assigned between them; a decoder stub (`isTracked === false`) or a
         // foreign tree gets a fresh tree. Contract: `ChangeTree.values`.
         if (existing.ref === instance && existing.isTracked !== false) { return; }
-        // a decoder stub of this instance keeps its decoded `$values` (the new tree adopts them)
-        if (existing.ref !== instance) { instance[$values] = undefined; }
-        setTree(instance, createTree(instance));
+        // a decoder stub of this instance hands its decoded fields to the new tree; another instance's tree is dropped
+        setTree(instance, createTree(instance, (existing.ref === instance) ? existing : undefined));
     }
 
     /** Fast path of {@link Schema.initialize} for a Schema instance with no tree slot yet (the constructor's `this`, `clone()`'s `Object.create`) — `stampTree` throws otherwise. */
     private static initializeOwn(instance: any) {
-        stampTree(instance, createTree(instance)); // the tree creates `$values`, sized to the class
+        stampTree(instance, createTree(instance)); // the tree creates `$values` / `$slots`, sized to the class
     }
 
     /**
      * Decoder-side factory. Skips the user subclass ctor entirely —
      * decoder-built instances are passive mirrors of server state, so any
      * field initializer / ctor body work would be overwritten by the
-     * decoded ADDs immediately after. Assignment order matches
-     * {@link Schema.initialize} ($values, then $changes) so tracked and
-     * untracked instances follow the same property-addition order, and so
-     * the UntrackedChangeTree can cache the `$values` array like ChangeTree.
+     * decoded ADDs immediately after. The stub creates the fields like a
+     * tracked tree does (`$values` / `$slots`, then the tree slot), so both
+     * kinds of instance add their properties in one order.
      *
      * The `this:` constraint pins the return type to the concrete subclass
      * when called as `Player.initializeForDecoder()`, not the base Schema.
      */
     static initializeForDecoder<T extends Schema = Schema>(this: { prototype: T } & typeof Schema): T {
         const inst: any = Object.create(this.prototype);
-        inst[$values] = descriptorOf(this).valuesTemplate.slice(); // exact size, packed — see EncodeDescriptor.valuesTemplate
-        stampTree(inst, createUntrackedChangeTree(inst));
+        stampTree(inst, createUntrackedChangeTree(inst, descriptorOf(this)));
         return inst;
     }
 
@@ -124,16 +126,16 @@ export class Schema<C = any> implements IRef {
     [$reset](): void {
         const desc = descriptorOf(this.constructor);
         const refIndexes = desc.refIndexes;
-        const values = this[$values];
+        const tree = treeOf(this);
 
         for (let i = 0; i < refIndexes.length; i++) {
-            const child = fieldOf(desc, this, values, refIndexes[i]);
+            const child = fieldOf(desc, this, tree, refIndexes[i]);
             // ref fields hold a child Schema or collection (both implement
             // [$reset]); skip undefined/null. Optional-chain is a cheap guard.
             child?.[$reset]?.();
         }
 
-        treeOf(this).recycle();
+        tree.recycle();
         // Clear the refId by ASSIGNMENT (not `delete`): `delete` would force the
         // instance into V8 dictionary mode, making release() as expensive as the
         // construction it saves. `=== undefined` in Root.add still assigns a fresh
@@ -245,7 +247,7 @@ export class Schema<C = any> implements IRef {
         for (let i = 0; i < names.length; i++) {
             const name = names[i];
             if (name === undefined) continue;
-            const value = source[name];
+            const value = valueIfSet(source, name); // (a Schema as `source`: its unset numbers stay unset)
             if (value !== undefined) setters[i].call(target, value);
         }
         // Copy non-tracked own properties (e.g. `notSynched: true`).
@@ -388,11 +390,12 @@ export class Schema<C = any> implements IRef {
         const desc = treeOf(cloned).encDescriptor ?? descriptorOf(cloned.constructor);
         const names = desc.names;
         const setters = desc.setters;
+        const tree = treeOf(this);
         for (let i = 0; i < names.length; i++) {
             const name = names[i];
             if (name === undefined) continue;
-            let value = fieldOf(desc, this, (this as any)[$values], i);
-            if (value === undefined) continue; // already undefined on a fresh instance
+            let value = fieldOf(desc, this, tree, i);
+            if (value === undefined) continue; // already unset on a fresh instance
             if (typeof value === "object" && typeof value?.clone === "function") value = value.clone();
             setters[i].call(cloned, value);
         }
@@ -403,14 +406,17 @@ export class Schema<C = any> implements IRef {
     toJSON (this: any): ToJSON<this> {
         const obj: any = {};
         const metadata = this.constructor[Symbol.metadata];
+        const desc = descriptorOf(this.constructor);
+        const tree = treeOf(this);
         for (const index in metadata) {
             const field = metadata[index] as MetadataField;
+            if (field.deprecated) continue;
             const fieldName = field.name;
-            if (!field.deprecated && this[fieldName] !== null && typeof (this[fieldName]) !== "undefined") {
-                obj[fieldName] = (typeof (this[fieldName]['toJSON']) === "function")
-                    ? this[fieldName]['toJSON']()
-                    : this[fieldName];
-            }
+            const value = this[fieldName];
+            if (value === null || value === undefined) continue;
+            // a number field reads 0 while unset: only one that holds a value is reported
+            if (value === 0 && isUnsetNumber(desc, tree, field.index)) continue;
+            obj[fieldName] = (typeof (value['toJSON']) === "function") ? value['toJSON']() : value;
         }
         return obj;
     }
@@ -424,7 +430,7 @@ export class Schema<C = any> implements IRef {
     }
 
     [$getByIndex](index: number): any {
-        return fieldOf(descriptorOf(this.constructor), this, (this as any)[$values], index);
+        return fieldOf(descriptorOf(this.constructor), this, treeOf(this), index);
     }
 
     [$deleteByIndex](index: number): void {

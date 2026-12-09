@@ -3,6 +3,7 @@ import { $changes, Schema, schema, t, type, unreliable, patchOnly, view, ArraySc
 import { Encoder } from "../src/encoder/Encoder";
 import { Decoder } from "../src/decoder/Decoder";
 import { createInstanceFromReflection, getEncoder, getDecoder } from "./Schema";
+import { assertUnset } from "./Schema";
 
 describe("@unreliable and @patchOnly", () => {
 
@@ -182,7 +183,7 @@ describe("@unreliable and @patchOnly", () => {
             const fresh = createInstanceFromReflection(state);
             fresh.decode(encoder.encodeAll());
             assert.strictEqual((fresh as any).persistent, "kept");
-            assert.strictEqual((fresh as any).ephemeral, undefined,
+            assertUnset((fresh as any), "ephemeral",
                 "patchOnly field must be absent from encodeAll snapshot");
 
             // Tick-connected client: gets ephemeral via encode()
@@ -209,7 +210,7 @@ describe("@unreliable and @patchOnly", () => {
             const fresh = createInstanceFromReflection(state);
             fresh.decode(encoder.encodeAll());
             assert.strictEqual((fresh as any).name, "s");
-            assert.strictEqual((fresh as any).frame, undefined);
+            assert.strictEqual((fresh as any).toJSON().frame, undefined);
 
             // Reliable encode carries `frame`'s first value with the ADD —
             // patchOnly only excludes it from the full-sync snapshot above.
@@ -330,7 +331,7 @@ describe("@unreliable and @patchOnly", () => {
             // bootstrap to make refs available
             getDecoder(sharedOnly).decode(encoder.encodeAll());
             getDecoder(sharedOnly).decode(uShared);
-            assert.strictEqual((sharedOnly as any).secret, undefined,
+            assertUnset((sharedOnly as any), "secret",
                 "@unreliable + @view must NOT emit on the shared unreliable pass");
 
             // Unreliable view pass for visible client: secret IS emitted.
@@ -347,7 +348,7 @@ describe("@unreliable and @patchOnly", () => {
             getDecoder(decodedHidden).decode(encoder.encodeAll());
             getDecoder(decodedHidden).decode(uViewHidden);
             assert.strictEqual((decodedHidden as any).prop, "public");
-            assert.strictEqual((decodedHidden as any).secret, undefined,
+            assertUnset((decodedHidden as any), "secret",
                 "hidden client must never receive @view-tagged secret");
 
             encoder.discardChanges();

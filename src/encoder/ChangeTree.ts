@@ -21,7 +21,7 @@
  */
 import { ARRAY_OP, KIND_ARRAY, KIND_MAP, OPERATION } from "../encoding/spec.js";
 import { Schema } from "../Schema.js";
-import { $elements, $changes, $childType, $onEncodeEnd, $getByIndex, $refId, $numFields, $values, type $deleteByIndex } from "../types/symbols.js";
+import { $elements, $changes, $childType, $onEncodeEnd, $getByIndex, $refId, $numFields, type $deleteByIndex } from "../types/symbols.js";
 
 import type { MapSchema } from "../types/custom/MapSchema.js";
 import type { ArraySchema } from "../types/custom/ArraySchema.js";
@@ -33,7 +33,7 @@ import type { StreamSchema } from "../types/custom/StreamSchema.js";
 import { Root } from "./Root.js";
 import { Metadata } from "../Metadata.js";
 import { type ChangeRecorder, SchemaChangeRecorder, popcount32 } from "./ChangeRecorder.js";
-import { type EncodeDescriptor, descriptorOf, fieldOf } from "./EncodeDescriptor.js";
+import { type EncodeDescriptor, type FieldStore, descriptorOf, fieldOf } from "./EncodeDescriptor.js";
 import { ArrayLog } from "./ArrayLog.js";
 import { KeyedRecorder } from "./KeyedRecorder.js";
 import { arrCopy } from "../types/custom/arrayOps.js";
@@ -182,15 +182,6 @@ export function defineRefAccessors(proto: object): void {
     Object.defineProperties(proto, REF_ACCESSORS);
 }
 
-// Pure arithmetic, no `this` — V8 inlines into encode-loop forEach.
-// Mirror of `ChangeTree._opAt` for the inline-ops-only branch.
-function readInlineOpByte(low: number, high: number, index: number): number {
-    const shift = (index & 3) << 3;
-    return (index < 4)
-        ? (low >>> shift) & 0xFF
-        : (high >>> shift) & 0xFF;
-}
-
 // Adapter that lets `forEach(cb)` delegate to `forEachWithCtx(cb, _invokeNoCtx)` —
 // no per-call closure allocation. See ChangeRecorder.ts for the same pattern.
 const _invokeNoCtx = (
@@ -284,6 +275,27 @@ export const NEEDS_RESTAGE = 128;
 export const PENDING_FILTER_REFRESH = 256;
 // Mutations on the ref are NOT tracked while set. See pause/resume/untracked.
 export const IS_PAUSED = 512;
+// Explicit op bytes may be pending on this Schema tree (see `ChangeTree.ops`).
+export const HAS_OPS = 1024;
+// Attached to a Root and not in its change queue: the next recorded change
+// must enqueue the tree. Set when the tree gets its root or leaves the queue,
+// cleared by `Root.enqueueChangeTree` and when the root is dropped.
+export const NEEDS_ENQUEUE = 2048;
+// The class has `@unreliable` / `@fullStateOnly` fields: `change()` routes each field.
+const IS_ROUTED = 4096;
+// An `UntrackedChangeTree`: nothing is recorded.
+const IS_UNTRACKED = 8192;
+// The tree of a Schema with declared fields (not a collection's) — see `ChangeTree._isSchema`.
+const IS_SCHEMA = 16384;
+/**
+ * With none of these set, recording an ADD on field `index` of a Schema is
+ * `tree.dirtyLow |= 1 << index` (`dirtyHigh` from 32 up), which is what the
+ * primitive field setters inline; any of them sends the setter to
+ * {@link ChangeTree.change}. Kept true by: `IS_ROUTED` from construction,
+ * `HAS_OPS` while a DELETE this ADD must turn into DELETE_AND_ADD may be
+ * pending, `NEEDS_ENQUEUE` until the tree is queued.
+ */
+export const SLOW_CHANGE = IS_PAUSED | IS_FULL_STATE_ONLY | HAS_OPS | NEEDS_ENQUEUE | IS_ROUTED | IS_UNTRACKED;
 /**
  * Flags a child inherits from its parent's own transitive state via
  * `checkInheritedFlags`. Read as a bitwise mask so the inheritance step
@@ -345,32 +357,36 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
     refId: number | undefined;
 
     /**
-     * The Schema instance's `$values` backing array (`undefined` for
-     * collections). Cached here so the generated field setters reach it
-     * through one `this[$changes]` load — a setter closure is shared by
-     * every class that declares that field shape, so each `this[...]`
-     * access in it is megamorphic; the tree's own fields are not.
+     * The Schema instance's backing arrays (`undefined` for collections):
+     * `values` is its `$values` (the number fields), `slots` its
+     * `$slots` (every other field). Cached here so the generated field
+     * setters reach them through one `this[$changes]` load — a setter closure
+     * is shared by every class that declares that field shape, so each
+     * `this[...]` access in it is megamorphic; the tree's own fields are not.
      *
      * Contract (the one place it is written down):
-     * - Schema tree: `values === ref[$values]` for as long as the tree is
-     *   installed. `$values` is created by this constructor (or, for a
-     *   decoder-built instance, by `initializeForDecoder` before its stub
-     *   caches it; the attach-time upgrade of that stub keeps it) and is
-     *   only replaced together with the tree, by `Schema.initialize`'s
-     *   fresh-tree branch. Collection tree: `undefined`.
+     * - Schema tree: `values === ref[$values]` and `slots === ref[$slots]`
+     *   for as long as the tree is installed — except that a class with no
+     *   field of one kind shares one empty array here and leaves the
+     *   instance without the property. The arrays are created with the
+     *   instance's first tree (`allocFields`), handed to the tree that
+     *   replaces a decoder's stub (`adoptFields`), and only replaced
+     *   together with the tree, by `Schema.initialize`'s fresh-tree branch.
+     *   Collection tree: `undefined`.
      * - A tree belongs to the instance it was built for (`ref`). Installing
      *   a tree built for ANOTHER instance through the `[$changes]` setter is
-     *   unsupported: its `values`, `ref` and parent edges keep pointing at
+     *   unsupported: its arrays, `ref` and parent edges keep pointing at
      *   the other instance.
      * - `Schema.initialize` keeps an own tracked tree (idempotent), and
      *   replaces anything else (no tree, a decoder stub, a foreign tree).
      * - Readers: the encoder (`enterFrame`, the encode loop) and the live
-     *   walk (`forEachLiveWithCtx`) read `values` unguarded — only Schema
+     *   walk (`forEachLiveWithCtx`) read them unguarded — only Schema
      *   trees reach them; the ref-field walks read through `fieldOf`, whose
-     *   `values !== undefined` guard (one compare) covers trees built by
+     *   `slots !== undefined` guard (one compare) covers trees built by
      *   another library copy.
      */
-    values: any[] | undefined;
+    values: number[] | undefined;
+    slots: any[] | undefined;
 
     /** True when `ref` is an ArraySchema. */
     get isArray(): boolean { return this.encDescriptor.kind === KIND_ARRAY; }
@@ -420,16 +436,27 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
 
     // Schema vs Collection discriminator. Set once in ctor, never changes —
     // per-tree-stable branch for inline ChangeRecorder dispatch.
-    _isSchema: boolean = false;
+    get _isSchema(): boolean { return (this.flags & IS_SCHEMA) !== 0; }
 
     // Inline reliable SchemaChangeRecorder state (valid only if _isSchema).
     dirtyLow: number = 0;
     dirtyHigh: number = 0;
 
-    // Inline ops for Schemas with ≤8 fields (4 op-bytes per number).
-    // When `ops` is set (>8 fields), reads/writes go through the Uint8Array.
-    opsLow: number = 0;
-    opsHigh: number = 0;
+    /**
+     * Number fields (`$values`) that hold a value, by field index: an unset
+     * one reads `0` there, and this bit is what keeps it out of a full sync,
+     * `toJSON()` and `clone()`. Set by the setters and the decoder, cleared
+     * when the field is set to `undefined` / `null`.
+     */
+    hasLow: number = 0;
+    hasHigh: number = 0;
+
+    /**
+     * Explicit op bytes by field index, allocated with the first one. A
+     * dirty field whose byte is 0 is an ADD — a setter records one by
+     * setting the dirty bit alone — so only DELETE / DELETE_AND_ADD land
+     * here; all zeros unless `HAS_OPS` is set.
+     */
     ops?: Uint8Array;
 
     /**
@@ -584,7 +611,8 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
         return Metadata.hasStreamAtIndex(this.metadata, index);
     }
 
-    constructor(ref: T) {
+    /** `from`: the tree (a decoder's stub) whose fields `ref` already holds — see `adoptFields`. */
+    constructor(ref: T, from?: FieldStore) {
         this.ref = ref;
         this.refId = undefined;
         // Parent slots exist from construction: added later they are three shape
@@ -592,7 +620,9 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
         this.parentTree = undefined;
         this._parentIndex = undefined;
         this.aux = undefined;
-        this.values = undefined; // filled below, once the class descriptor is known (slot kept here: one field order for every tree)
+        // filled below, once the class descriptor is known (assigned here too: one field order for every tree)
+        this.values = undefined;
+        this.slots = undefined;
 
         // Single per-class lookup that subsumes Symbol.metadata,
         // isValidInstance, $filter, the recorder factory and the bitmasks.
@@ -600,16 +630,12 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
         const desc = descriptorOf(ref.constructor);
         this.encDescriptor = desc;
         if (desc.isSchema) {
-            // The instance's `$values` array, created HERE: exact size and packed
-            // (see `EncodeDescriptor.valuesTemplate`). A decoder-built instance
-            // being upgraded (`ensureTracked`) already has one.
-            let values: any[] | undefined = (ref as any)[$values];
-            if (values === undefined) { values = (ref as any)[$values] = desc.valuesTemplate.slice(); }
-            this.values = values;
+            if (from === undefined) allocFields(this, ref, desc);
+            else adoptFields(this, from);
+            this.flags |= (desc.hasAnyUnreliable || desc.hasAnyFullStateOnly) ? IS_SCHEMA | IS_ROUTED : IS_SCHEMA;
         }
 
         const isSchema = desc.isSchema;
-        this._isSchema = isSchema;
 
         // Assign every optional slot so Schema and Collection trees share
         // one hidden-class transition path. The published build emits native
@@ -623,10 +649,7 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
         this.tagBits = undefined;
         this.tagViews = undefined;
 
-        if (isSchema) {
-            const numFields = desc.numFields;
-            if (numFields > 7) this.ops = new Uint8Array(numFields + 1);
-        } else {
+        if (!isSchema) {
             // a class's own `static [$recorder]`, else the recorder of its kind
             this.rec = (desc.newRecorder !== undefined) ? desc.newRecorder()
                 : (desc.kind === KIND_ARRAY) ? new ArrayLog() : new KeyedRecorder();
@@ -638,26 +661,19 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
     // these — they record on `rec` directly.
     // ────────────────────────────────────────────────────────────────────
 
-    // Schema-only helpers that own all inline-vs-array dispatch.
+    /** Pending op of Schema field `index` (0: none): its explicit byte, else ADD for a dirty field. */
     private _opAt(index: number): number {
-        const ops = this.ops;
-        if (ops !== undefined) return ops[index];
-        const shift = (index & 3) << 3;
-        return (index < 4)
-            ? (this.opsLow >>> shift) & 0xFF
-            : (this.opsHigh >>> shift) & 0xFF;
+        const dirty = (index < 32) ? this.dirtyLow & (1 << index) : this.dirtyHigh & (1 << (index - 32));
+        if (dirty === 0) return 0;
+        if ((this.flags & HAS_OPS) === 0) return OPERATION.ADD;
+        const op = this.ops![index];
+        return (op !== 0) ? op : OPERATION.ADD;
     }
 
-    private _opPut(index: number, op: OPERATION): void {
-        const ops = this.ops;
-        if (ops !== undefined) {
-            ops[index] = op;
-            return;
-        }
-        const shift = (index & 3) << 3;
-        const mask = ~(0xFF << shift);
-        if (index < 4) this.opsLow = (this.opsLow & mask) | (op << shift);
-        else this.opsHigh = (this.opsHigh & mask) | (op << shift);
+    /** The explicit op bytes, for writing one. */
+    private _explicitOps(): Uint8Array {
+        this.flags |= HAS_OPS;
+        return this.ops ??= new Uint8Array(this.encDescriptor.numFields + 1);
     }
 
     private _markDirty(index: number): void {
@@ -666,23 +682,28 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
     }
 
     record(index: number, op: OPERATION): void {
-        const prev = this._opAt(index);
-        if (prev === 0) this._opPut(index, op);
-        else if (prev === OPERATION.DELETE) this._opPut(index, OPERATION.DELETE_AND_ADD);
-        // Promote ADD → DELETE_AND_ADD when a ref is replaced in the
-        // same tick. Otherwise the on-wire op collapses to plain ADD
-        // and the decoder's `refs` map leaks the displaced refId —
-        // harmless on its own, but refId pooling turns that leak into
-        // a catastrophic rebinding when the refId is later reused.
-        else if (prev === OPERATION.ADD && op === OPERATION.DELETE_AND_ADD) {
-            this._opPut(index, OPERATION.DELETE_AND_ADD);
+        // A plain ADD is the dirty bit alone, unless explicit ops are pending.
+        if (op !== OPERATION.ADD || (this.flags & HAS_OPS) !== 0) {
+            const prev = this._opAt(index);
+            if (prev === 0) {
+                if (op !== OPERATION.ADD) this._explicitOps()[index] = op;
+            } else if (prev === OPERATION.DELETE) {
+                this.ops![index] = OPERATION.DELETE_AND_ADD;
+            } else if (prev === OPERATION.ADD && op === OPERATION.DELETE_AND_ADD) {
+                // Promote ADD → DELETE_AND_ADD when a ref is replaced in the
+                // same tick. Otherwise the on-wire op collapses to plain ADD
+                // and the decoder's `refs` map leaks the displaced refId —
+                // harmless on its own, but refId pooling turns that leak into
+                // a catastrophic rebinding when the refId is later reused.
+                this._explicitOps()[index] = OPERATION.DELETE_AND_ADD;
+            }
+            // else: existing ADD / DELETE_AND_ADD — preserve op-byte.
         }
-        // else: existing ADD / DELETE_AND_ADD — preserve op-byte.
         this._markDirty(index);
     }
 
     recordDelete(index: number, op: OPERATION): void {
-        this._opPut(index, op);
+        this._explicitOps()[index] = op;
         this._markDirty(index);
     }
 
@@ -705,29 +726,17 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
         if (this._isSchema) {
             let low = this.dirtyLow;
             let high = this.dirtyHigh;
-            const ops = this.ops;
-            if (ops !== undefined) {
-                while (low !== 0) {
-                    const bit = low & -low;
-                    const fieldIndex = 31 - Math.clz32(bit);
-                    low ^= bit;
-                    cb(ctx, fieldIndex, ops[fieldIndex]);
-                }
-                while (high !== 0) {
-                    const bit = high & -high;
-                    const fieldIndex = 31 - Math.clz32(bit) + 32;
-                    high ^= bit;
-                    cb(ctx, fieldIndex, ops[fieldIndex]);
-                }
-            } else {
-                const ol = this.opsLow;
-                const oh = this.opsHigh;
-                while (low !== 0) {
-                    const bit = low & -low;
-                    const fieldIndex = 31 - Math.clz32(bit);
-                    low ^= bit;
-                    cb(ctx, fieldIndex, readInlineOpByte(ol, oh, fieldIndex));
-                }
+            while (low !== 0) {
+                const bit = low & -low;
+                const fieldIndex = 31 - Math.clz32(bit);
+                low ^= bit;
+                cb(ctx, fieldIndex, this._opAt(fieldIndex));
+            }
+            while (high !== 0) {
+                const bit = high & -high;
+                const fieldIndex = 31 - Math.clz32(bit) + 32;
+                high ^= bit;
+                cb(ctx, fieldIndex, this._opAt(fieldIndex));
             }
             return;
         }
@@ -766,8 +775,11 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
         if (this._isSchema) {
             this.dirtyLow = 0;
             this.dirtyHigh = 0;
-            if (this.ops !== undefined) this.ops.fill(0);
-            else { this.opsLow = 0; this.opsHigh = 0; }
+            const flags = this.flags;
+            if ((flags & HAS_OPS) !== 0) {
+                this.ops!.fill(0);
+                this.flags = flags & ~HAS_OPS;
+            }
             return;
         }
         this.rec?.reset();
@@ -800,7 +812,8 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
         // back to a freshly-constructed tree: IS_NEW, no inherited flags
         // (FILTERED/PATCH_ONLY/STATIC/STREAM are re-derived on the next setParent),
         // not paused. NEEDS_RESTAGE makes the next Root.add re-stage retained field values.
-        this.flags = IS_NEW | NEEDS_RESTAGE;
+        // (IS_SCHEMA / IS_ROUTED are the class's, not the instance's life.)
+        this.flags = IS_NEW | NEEDS_RESTAGE | (this.flags & (IS_SCHEMA | IS_ROUTED));
         this._fullSyncGen = 0;
         // drop the wire identity: a reused instance re-enters under a fresh refId
         this.refId = undefined;
@@ -893,6 +906,21 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
      * `hasAnyUnreliable`, so schemas without the modifier never read `flags`.
      */
     change(index: number, operation: OPERATION = OPERATION.ADD) {
+        // The first set of a tick — every tick, for a Schema that changes
+        // each one — has nothing to decide (see SLOW_CHANGE): mark the field
+        // and join the root's queue. Kept apart from the general case below
+        // so that inlining this at a setter's call site stays cheap: V8
+        // otherwise spends its budget here and leaves the caller's next
+        // setters as calls, which box every fraction they are passed.
+        if ((this.flags & SLOW_CHANGE) === NEEDS_ENQUEUE && operation === OPERATION.ADD) {
+            this._markDirty(index);
+            this.root!.enqueueChangeTree(this);
+            return;
+        }
+        this._change(index, operation);
+    }
+
+    private _change(index: number, operation: OPERATION): void {
         if ((this.flags & IS_PAUSED) !== 0 || this.isFieldFullStateOnly(index)) return;
         if (this.isFieldUnreliable(index) && !this.isNew) {
             this.ensureUnreliableRecorder().record(index, operation);
@@ -977,7 +1005,8 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
         if (!this._isSchema) (this.ref as any)[$onEncodeEnd]?.(true);
         this.reset();
         this.changesNode = undefined;
-        this.isNew = false;
+        // out of the queue: the next change enqueues again
+        this.flags = (this.flags & ~IS_NEW) | NEEDS_ENQUEUE;
     }
 
     // Clear the unreliable dirty bucket after an unreliable encode pass.
@@ -1087,12 +1116,14 @@ export class UntrackedChangeTree {
      * copy without the getter — reads as tracked. Test `isTracked === false`.
      */
     get isTracked(): false { return false; }
-    /** The instance's `$values` array (see ChangeTree.values); `undefined` for collections. */
-    values: any[] | undefined;
+    /** The instance's `$values` / `$slots` arrays and number-presence bits (see ChangeTree.values, ChangeTree.hasLow); `undefined` / 0 for collections. */
+    values: number[] | undefined = undefined;
+    slots: any[] | undefined = undefined;
+    hasLow: number = 0;
+    hasHigh: number = 0;
 
     constructor(ref: Ref) {
         this.ref = ref;
-        this.values = (ref as any)[$values];
     }
 
     // Mutation surface — all no-ops.
@@ -1150,7 +1181,7 @@ export class UntrackedChangeTree {
         const refIndexes = desc.refIndexes;
         for (let i = 0; i < refIndexes.length; i++) {
             const index = refIndexes[i];
-            const value = fieldOf(desc, ref, this.values, index);
+            const value = fieldOf(desc, ref, this, index);
             if (!value) continue;
             callback(refTreeOf(value)!, index);
         }
@@ -1166,24 +1197,42 @@ export class UntrackedChangeTree {
 }
 Object.assign(UntrackedChangeTree.prototype, {
     root: undefined, parentRef: undefined, rec: undefined,
-    paused: false, isNew: false, flags: 0, tracking: false, isArray: false,
+    paused: false, isNew: false, flags: IS_UNTRACKED, tracking: false, isArray: false,
 });
 
-// Factory, cast to ChangeTree so call sites that type `$changes` as
-// `ChangeTree` accept it. The surface overlap above covers every read/write
-// the decoder path reaches.
-export function createUntrackedChangeTree(ref: Ref): ChangeTree {
-    return new UntrackedChangeTree(ref) as unknown as ChangeTree;
+/** Give a new Schema instance its fields — see `FieldAllocator`. */
+function allocFields(tree: FieldStore, ref: any, desc: EncodeDescriptor): void {
+    desc.allocFields(tree, ref, desc.valuesTemplate, desc.slotsTemplate);
 }
 
-/** The untracked {@link createTree}: also creates a Schema's `$values`, which a `ChangeTree` does itself. */
-export function createStubTree(ref: Ref): ChangeTree {
-    const r: any = ref;
-    if (r[$values] === undefined) {
-        const desc = descriptorOf(r.constructor);
-        if (desc.isSchema) r[$values] = desc.valuesTemplate.slice();
+/** Hand an instance's fields over to the tree that replaces `from` on it (a decoder's stub, upgraded or re-initialized). */
+function adoptFields(tree: FieldStore, from: FieldStore): void {
+    tree.values = from.values;
+    tree.slots = from.slots;
+    tree.hasLow = from.hasLow;
+    tree.hasHigh = from.hasHigh;
+}
+
+// Factories, cast to ChangeTree so call sites that type `$changes` as
+// `ChangeTree` accept it. The surface overlap above covers every read/write
+// the decoder path reaches.
+
+/** The stub of a decoder-built instance; `desc`: its class's descriptor when it is a Schema. */
+export function createUntrackedChangeTree(ref: Ref, desc?: EncodeDescriptor): ChangeTree {
+    const tree = new UntrackedChangeTree(ref);
+    if (desc !== undefined) allocFields(tree, ref, desc);
+    return tree as unknown as ChangeTree;
+}
+
+/** The untracked {@link createTree}. */
+export function createStubTree(ref: Ref, from?: FieldStore): ChangeTree {
+    const tree = new UntrackedChangeTree(ref);
+    if (from !== undefined) adoptFields(tree, from);
+    else {
+        const desc = descriptorOf(ref.constructor);
+        if (desc.isSchema) allocFields(tree, ref, desc);
     }
-    return new UntrackedChangeTree(ref) as unknown as ChangeTree;
+    return tree as unknown as ChangeTree;
 }
 
 /**
@@ -1192,7 +1241,7 @@ export function createStubTree(ref: Ref): ChangeTree {
  * nothing else in the library constructs a `ChangeTree`, so a bundle that
  * never imports `Encoder` leaves the change tracking out.
  */
-export let createTree: (ref: Ref) => ChangeTree = createStubTree;
+export let createTree: (ref: Ref, from?: FieldStore) => ChangeTree = createStubTree;
 
 /** Turns a stub attached to an encoder into a real tree (`ensureTracked`); installed with {@link createTree}. */
 export let upgradeTree: ((stub: ChangeTree) => ChangeTree) | undefined = undefined;

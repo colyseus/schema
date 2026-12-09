@@ -198,9 +198,8 @@ export class ReferenceTracker {
                 : ((ref.constructor as any)[Symbol.metadata] != null) ? descriptorOf(ref.constructor) : undefined;
             if (desc !== undefined) {
                 const refIndexes = desc.refIndexes;
-                const values = tree.values;
                 for (let i = 0, len = refIndexes.length; i < len; i++) {
-                    const childRefId = decodedRefIdOf(fieldOf(desc, ref, values, refIndexes[i]));
+                    const childRefId = decodedRefIdOf(fieldOf(desc, ref, tree, refIndexes[i]));
                     if (childRefId !== undefined && !this.deletedRefs.has(childRefId)) {
                         this.removeRef(childRefId);
                     }

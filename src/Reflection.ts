@@ -1,4 +1,4 @@
-import { PrimitiveType, schema, SchemaType } from "./annotations.js";
+import { isNumberType, PrimitiveType, schema, SchemaType } from "./annotations.js";
 import { TypeContext } from "./types/TypeContext.js";
 import { Metadata } from "./Metadata.js";
 import { Iterator } from "./encoding/decode.js";
@@ -7,7 +7,9 @@ import { Decoder } from "./decoder/Decoder.js";
 import { Schema, isSchemaBase } from "./Schema.js";
 import { t, FieldBuilder } from "./types/builder.js";
 import { ArraySchema } from "./types/custom/ArraySchema.js";
-import { $encodeDescriptor, $encodeReflection, $numFields, $values } from "./types/symbols.js";
+import { $encodeDescriptor, $encodeReflection, $numFields, $slots, $values } from "./types/symbols.js";
+import { dropNumber, markNumber, type FieldAccessor } from "./encoder/EncodeDescriptor.js";
+import { treeOf } from "./encoder/ChangeTree.js";
 import { isQuantizedType, resolveQuantize } from "./types/quantize.js";
 import { PROTOCOL_VERSION } from "./encoding/spec.js";
 import { readUvarint } from "./encoding/varint.js";
@@ -72,7 +74,8 @@ export type QuantizedDescriptor = SchemaType<typeof QuantizedDescriptor>;
 export const ReflectionField = schema({
     name: t.string(),
     type: t.string(),
-    referencedType: t.number(),
+    /** Type id of a Schema child, -1 for a primitive one (`.optional()`: its absence is the "primitive field" signal on decode). */
+    referencedType: t.number().optional(),
     /** Primitive child of a collection (`array`/`map`/... of "string" etc.) —
      *  its own slot, replacing the legacy `"array:string"` colon packing. */
     childPrimitive: t.string(),
@@ -87,7 +90,8 @@ export type ReflectionField = SchemaType<typeof ReflectionField>;
 
 export const ReflectionType = schema({
     id: t.number(),
-    extendsId: t.number(),
+    /** Parent type id (`.optional()`: its absence is the "extends Schema" signal). */
+    extendsId: t.number().optional(),
     fields: t.array(ReflectionField),
 }, "ReflectionType");
 export type ReflectionType = SchemaType<typeof ReflectionType>;
@@ -264,20 +268,35 @@ Reflection.decode = function <T extends Schema = Schema>(bytes: Uint8Array, it: 
     return new Decoder<T>(state, typeContext);
 }
 
-const slotAccessors: PropertyDescriptor[] = [];
+const slotAccessors: FieldAccessor[] = [];
+const numberAccessors: FieldAccessor[] = [];
 
 /**
  * A reflected field's accessor, shared by every reflected class (per field
- * index): the generated getter over `this[$values][index]` with an untracked
- * setter. The decoder writes such slots directly (`EncodeDescriptor.access`);
+ * index): the generated getter over `this[$slots][index]` — or, for a number
+ * field (`numberField`), `this[$values][index]` — with an untracked setter. The
+ * decoder writes such slots directly (`EncodeDescriptor.access`);
  * `makeEncodable` swaps in the tracked accessors.
  */
-function slotAccessor(index: number): PropertyDescriptor {
-    let accessor = slotAccessors[index];
+function slotAccessor(index: number, numberField: boolean): FieldAccessor {
+    const accessors = numberField ? numberAccessors : slotAccessors;
+    let accessor = accessors[index];
     if (accessor === undefined) {
-        const get = function (this: any) { return this[$values][index]; };
-        const set = function (this: any, value: any) { this[$values][index] = value; };
-        accessor = slotAccessors[index] = { get, set, enumerable: true, configurable: true };
+        accessor = accessors[index] = numberField ? {
+            get: function (this: any) { return this[$values][index]; },
+            set: function (this: any, value: any) {
+                // like the tracked setter: a number is stored with its presence bit, anything else clears the field
+                const tree = treeOf(this);
+                if (typeof value !== "number") { dropNumber(tree, index); return; }
+                tree.values![index] = value;
+                markNumber(tree, index);
+            },
+            enumerable: true, configurable: true, numberField: true,
+        } : {
+            get: function (this: any) { return this[$slots][index]; },
+            set: function (this: any, value: any) { this[$slots][index] = value; },
+            enumerable: true, configurable: true,
+        };
     }
     return accessor;
 }
@@ -326,7 +345,8 @@ export function materializeReflection<T extends Schema = Schema>(reflection: Ref
                 type = field.type;
             }
 
-            const accessor = slotAccessor(fieldIndex);
+            // (the handshake does not carry `.optional()`: a reflected number field always reads `0` while unset)
+            const accessor = slotAccessor(fieldIndex, isNumberType(type));
             Metadata.addField(metadata, fieldIndex, field.name, type, accessor);
             Object.defineProperty(schema.prototype, field.name, accessor);
         });

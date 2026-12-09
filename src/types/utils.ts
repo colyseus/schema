@@ -18,7 +18,7 @@ export function spliceOne(arr: any[], index: number): boolean {
 /**
  * Does `name` resolve on the prototype chain to the accessor `installed` (the
  * class's `metadata[$descriptors]` entry)? Then the field's value lives in
- * `$values[index]`; otherwise (a `manual` data slot, a user's accessor
+ * the instance's `$values` / `$slots`; otherwise (a `manual` data slot, a user's accessor
  * override) only `obj[name]` reaches it.
  */
 export function resolvesTo(proto: any, name: string, installed: PropertyDescriptor | undefined): boolean {

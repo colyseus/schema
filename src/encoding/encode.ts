@@ -208,6 +208,9 @@ function boolean(bytes: BufferLike, value: number, it: Iterator) {
   bytes[it.offset++] = value ? 1 : 0; // uint8
 };
 
+// The number writers by name too: `writeNumberField` calls each directly.
+export { int8, int16, int32, int64, uint64, float32, float64 };
+
 export const encode = {
     int8,
     uint8,

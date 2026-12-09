@@ -190,7 +190,7 @@ export class Decoder<T extends IRef = any> {
                 const ri: RefInfo = (tree.decodeInfo !== undefined) ? tree.decodeInfo : refInfoOf(ref);
                 const kind = ri.kind;
                 const changes = gated ? this.changesFor(refId, tree.decodeGen) : batch;
-                if (kind === KIND_SCHEMA) decodeSchemaOps(this, bytes, it, end, ref, refId, changes, ri.info!, tree.values);
+                if (kind === KIND_SCHEMA) decodeSchemaOps(this, bytes, it, end, ref, refId, changes, ri.info!, tree);
                 else if (kind === KIND_ARRAY) decodeArrayOps(this, bytes, it, end, ref, refId, changes, ri);
                 else decodeKeyValueOps(this, bytes, it, end, ref, refId, changes, kind === KIND_MAP, ri);
             } catch (e) {

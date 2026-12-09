@@ -153,32 +153,67 @@ const _f64 = new Float64Array(_conv);
  * float64 costs the same 9 bytes, holds every double (int64 wraps past 2^63),
  * and float32 still gets the 5-byte form for exact values such as 2^32.
  * Non-finite values also take the float64 form.
+ *
+ * Small on purpose, so it inlines into its callers: a field kept as an
+ * unboxed double then reaches the two writers below as an int32, or through
+ * the conversion scratch — as the argument of a call it would be boxed
+ * (an allocation per fraction written).
  */
 export function writeNumber(bytes: Uint8Array, value: number, it: Iterator): void {
-    if (value === (value | 0)) {
-        if (value >= 0) {
-            if (value < 0x80) { bytes[it.offset++] = value & 255; return; }
-            if (value < 0x100) { bytes[it.offset++] = 0xcc; bytes[it.offset++] = value & 255; return; }
-            if (value < 0x10000) { bytes[it.offset++] = 0xcd; bytes[it.offset++] = value & 255; bytes[it.offset++] = (value >> 8) & 255; return; }
-            bytes[it.offset++] = 0xce;
-        } else {
-            if (value >= -0x20) { bytes[it.offset++] = 0xe0 | (value + 0x20); return; }
-            if (value >= -0x80) { bytes[it.offset++] = 0xd0; bytes[it.offset++] = value & 255; return; }
-            if (value >= -0x8000) { bytes[it.offset++] = 0xd1; bytes[it.offset++] = value & 255; bytes[it.offset++] = (value >> 8) & 255; return; }
-            bytes[it.offset++] = 0xd2;
-        }
-        bytes[it.offset++] = value & 255;
-        bytes[it.offset++] = (value >> 8) & 255;
-        bytes[it.offset++] = (value >> 16) & 255;
-        bytes[it.offset++] = (value >> 24) & 255;
-        return;
+    const int = value | 0;
+    if (value !== int) { _f64[0] = value; writeNonInt32(bytes, it); }
+    else if ((int >>> 7) === 0) bytes[it.offset++] = int; // positive fixint
+    else writeInt32(bytes, int, it);
+}
+
+/**
+ * {@link writeNumber} for a Schema field, read from the doubles it is stored
+ * as. A function of its own because V8 keeps what a function has seen per
+ * function: here every value is a double, while the stock writer above
+ * mostly meets the small integers of collection entries and map keys, and
+ * stays on the integer-only code V8 makes for those.
+ */
+export function writeStoredNumber(bytes: Uint8Array, value: number, it: Iterator): void {
+    const int = value | 0;
+    if (value !== int) { _f64[0] = value; writeNonInt32(bytes, it); }
+    else if ((int >>> 7) === 0) bytes[it.offset++] = int; // positive fixint
+    else writeInt32(bytes, int, it);
+}
+
+// The writers below are kept short enough for V8 to inline into
+// `writeNumber` (one call per number, however it is reached): one offset
+// load and store each, and byte stores that rely on a `Uint8Array` keeping
+// the low 8 bits of what it is given.
+
+/** The integer forms of {@link writeNumber} past the positive fixint, which its callers write themselves. */
+function writeInt32(bytes: Uint8Array, value: number, it: Iterator): void {
+    const at = it.offset;
+    let tag: number;
+    if (value >= 0) {
+        tag = (value < 0x100) ? 0xcc : (value < 0x10000) ? 0xcd : 0xce;
+    } else {
+        if (value >= -0x20) { bytes[at] = 0xe0 | (value + 0x20); it.offset = at + 1; return; }
+        tag = (value >= -0x80) ? 0xd0 : (value >= -0x8000) ? 0xd1 : 0xd2;
     }
+    bytes[at] = tag;
+    bytes[at + 1] = value;
+    // 0xcc/0xd0: 1 byte, 0xcd/0xd1: 2, 0xce/0xd2: 4
+    const wide = tag & 3;
+    if (wide === 0) { it.offset = at + 2; return; }
+    bytes[at + 2] = value >> 8;
+    if (wide === 1) { it.offset = at + 3; return; }
+    bytes[at + 3] = value >> 16;
+    bytes[at + 4] = value >> 24;
+    it.offset = at + 5;
+}
+
+/** {@link writeNumber} for the value in `_f64[0]`, which is not an int32. */
+function writeNonInt32(bytes: Uint8Array, it: Iterator): void {
+    let value = _f64[0];
+    const at = it.offset;
     if (value === (value >>> 0)) { // 2^31..2^32-1: 5 bytes, where a float may need 9
-        bytes[it.offset++] = 0xce;
-        bytes[it.offset++] = value & 255;
-        bytes[it.offset++] = (value >> 8) & 255;
-        bytes[it.offset++] = (value >> 16) & 255;
-        bytes[it.offset++] = (value >> 24) & 255;
+        writeWord(bytes, at, 0xce, value | 0);
+        it.offset = at + 5;
         return;
     }
     if (value !== value) { value = 0; } // NaN rides as 0 (legacy behaviour)
@@ -187,27 +222,28 @@ export function writeNumber(bytes: Uint8Array, value: number, it: Iterator): voi
     else if (Math.abs(value) <= 3.4028235e+38) {
         _f32[0] = value;
         if (Math.abs(Math.abs(_f32[0]) - Math.abs(value)) < 1e-4) {
-            const bits = _i32[0];
-            bytes[it.offset++] = 0xca;
-            bytes[it.offset++] = bits & 255;
-            bytes[it.offset++] = (bits >> 8) & 255;
-            bytes[it.offset++] = (bits >> 16) & 255;
-            bytes[it.offset++] = (bits >> 24) & 255;
+            writeWord(bytes, at, 0xca, _i32[0]);
+            it.offset = at + 5;
             return;
         }
     }
     _f64[0] = value;
-    bytes[it.offset++] = 0xcb;
-    let bits = _i32[0]; // little-endian words
-    bytes[it.offset++] = bits & 255;
-    bytes[it.offset++] = (bits >> 8) & 255;
-    bytes[it.offset++] = (bits >> 16) & 255;
-    bytes[it.offset++] = (bits >> 24) & 255;
-    bits = _i32[1];
-    bytes[it.offset++] = bits & 255;
-    bytes[it.offset++] = (bits >> 8) & 255;
-    bytes[it.offset++] = (bits >> 16) & 255;
-    bytes[it.offset++] = (bits >> 24) & 255;
+    writeWord(bytes, at, 0xcb, _i32[0]); // little-endian words
+    const high = _i32[1];
+    bytes[at + 5] = high;
+    bytes[at + 6] = high >> 8;
+    bytes[at + 7] = high >> 16;
+    bytes[at + 8] = high >> 24;
+    it.offset = at + 9;
+}
+
+/** `tag`, then the 4 bytes of `bits`, little-endian. */
+function writeWord(bytes: Uint8Array, at: number, tag: number, bits: number): void {
+    bytes[at] = tag;
+    bytes[at + 1] = bits;
+    bytes[at + 2] = bits >> 8;
+    bytes[at + 3] = bits >> 16;
+    bytes[at + 4] = bits >> 24;
 }
 
 /**

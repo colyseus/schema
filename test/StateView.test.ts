@@ -3,6 +3,7 @@ import * as util from "util";
 import { Schema, type, view, schema, t, ArraySchema, MapSchema, StateView, Encoder, ChangeTree, $changes, $refId, OPERATION, SetSchema, CollectionSchema } from "../src";
 import { createClientWithView, encodeMultiple, assertEncodeAllMultiple, getDecoder, getEncoder, createInstanceFromReflection, encodeAllForView, encodeAllMultiple, assertRefIdCounts, assertNoOrphanRefs, InheritanceRoot, Position, joinSlices } from "./Schema";
 import { nanoid } from "nanoid";
+import { assertUnset } from "./Schema";
 
 describe("StateView", () => {
 
@@ -144,15 +145,15 @@ describe("StateView", () => {
 
             assert.strictEqual(client1.state.prop1, state.prop1);
             assert.strictEqual(client1.state.players.get("0").tag_default, state.players.get("0").tag_default);
-            assert.strictEqual(client1.state.players.get("0").tag_0, undefined);
-            assert.strictEqual(client1.state.players.get("0").tag_1, undefined);
+            assert.strictEqual(client1.state.players.get("0").toJSON().tag_0, undefined);
+            assert.strictEqual(client1.state.players.get("0").toJSON().tag_1, undefined);
 
             assert.strictEqual(client1.state.players.get("1").tag_default, state.players.get("1").tag_default);
             assert.strictEqual(client1.state.players.get("1").tag_0, state.players.get("1").tag_0);
-            assert.strictEqual(client1.state.players.get("1").tag_1, undefined);
+            assert.strictEqual(client1.state.players.get("1").toJSON().tag_1, undefined);
 
             assert.strictEqual(client1.state.players.get("2").tag_default, state.players.get("2").tag_default);
-            assert.strictEqual(client1.state.players.get("2").tag_0, undefined);
+            assert.strictEqual(client1.state.players.get("2").toJSON().tag_0, undefined);
             assert.strictEqual(client1.state.players.get("2").tag_1, state.players.get("2").tag_1);
             assert.strictEqual(client1.state.players.size, 5);
 
@@ -161,10 +162,10 @@ describe("StateView", () => {
             assert.strictEqual(client2.state.players.get("0").tag_default, state.players.get("0").tag_default);
             for (let i = 0; i < 5; i++) {
                 if (i !== 0) {
-                    assert.strictEqual(client2.state.players.get(i.toString()).tag_default, undefined);
+                    assert.strictEqual(client2.state.players.get(i.toString()).toJSON().tag_default, undefined);
                 }
-                assert.strictEqual(client2.state.players.get(i.toString()).tag_0, undefined);
-                assert.strictEqual(client2.state.players.get(i.toString()).tag_1, undefined);
+                assert.strictEqual(client2.state.players.get(i.toString()).toJSON().tag_0, undefined);
+                assert.strictEqual(client2.state.players.get(i.toString()).toJSON().tag_1, undefined);
             }
 
             assertEncodeAllMultiple(encoder, state, [client1, client2])
@@ -226,25 +227,25 @@ describe("StateView", () => {
             assert.strictEqual(clientA.state.players.get("p").tag_default, 1);
             assert.strictEqual(clientA.state.players.get("p").shared, 2);
             assert.strictEqual(clientA.state.players.get("p").only_a, 3);
-            assert.strictEqual(clientA.state.players.get("p").only_b, undefined);
+            assert.strictEqual(clientA.state.players.get("p").toJSON().only_b, undefined);
 
             // clientB sees tag_default, shared and only_b
             assert.strictEqual(clientB.state.players.get("p").tag_default, 1);
             assert.strictEqual(clientB.state.players.get("p").shared, 2);
-            assert.strictEqual(clientB.state.players.get("p").only_a, undefined);
+            assert.strictEqual(clientB.state.players.get("p").toJSON().only_a, undefined);
             assert.strictEqual(clientB.state.players.get("p").only_b, 4);
 
             // clientC sees tag_default only (Tag.C=4 shares no bits with mask 3)
             assert.strictEqual(clientC.state.players.get("p").tag_default, 1);
-            assert.strictEqual(clientC.state.players.get("p").shared, undefined);
-            assert.strictEqual(clientC.state.players.get("p").only_a, undefined);
-            assert.strictEqual(clientC.state.players.get("p").only_b, undefined);
+            assert.strictEqual(clientC.state.players.get("p").toJSON().shared, undefined);
+            assert.strictEqual(clientC.state.players.get("p").toJSON().only_a, undefined);
+            assert.strictEqual(clientC.state.players.get("p").toJSON().only_b, undefined);
 
             // clientDefault sees tag_default only
             assert.strictEqual(clientDefault.state.players.get("p").tag_default, 1);
-            assert.strictEqual(clientDefault.state.players.get("p").shared, undefined);
-            assert.strictEqual(clientDefault.state.players.get("p").only_a, undefined);
-            assert.strictEqual(clientDefault.state.players.get("p").only_b, undefined);
+            assert.strictEqual(clientDefault.state.players.get("p").toJSON().shared, undefined);
+            assert.strictEqual(clientDefault.state.players.get("p").toJSON().only_a, undefined);
+            assert.strictEqual(clientDefault.state.players.get("p").toJSON().only_b, undefined);
 
             // clientAB (added with Tag.A|Tag.B) sees shared, only_a AND only_b
             assert.strictEqual(clientAB.state.players.get("p").tag_default, 1);
@@ -269,11 +270,11 @@ describe("StateView", () => {
             encodeMultiple(encoder, state, [clientA, clientB, clientC, clientDefault, clientAB]);
 
             assert.strictEqual(clientA.state.players.get("p").only_a, 30);
-            assert.strictEqual(clientA.state.players.get("p").only_b, undefined);
-            assert.strictEqual(clientB.state.players.get("p").only_a, undefined);
+            assert.strictEqual(clientA.state.players.get("p").toJSON().only_b, undefined);
+            assert.strictEqual(clientB.state.players.get("p").toJSON().only_a, undefined);
             assert.strictEqual(clientB.state.players.get("p").only_b, 40);
-            assert.strictEqual(clientDefault.state.players.get("p").only_a, undefined);
-            assert.strictEqual(clientDefault.state.players.get("p").only_b, undefined);
+            assert.strictEqual(clientDefault.state.players.get("p").toJSON().only_a, undefined);
+            assert.strictEqual(clientDefault.state.players.get("p").toJSON().only_b, undefined);
 
             assertEncodeAllMultiple(encoder, state, [clientA, clientB, clientC, clientDefault, clientAB])
         });
@@ -301,7 +302,7 @@ describe("StateView", () => {
             client1.view.remove(state.item);
             encodeMultiple(encoder, state, [client1]);
 
-            assert.strictEqual(undefined, client1.state.item.amount);
+            assertUnset(client1.state.item, "amount");
 
             assertEncodeAllMultiple(encoder, state, [client1])
         });
@@ -359,7 +360,7 @@ describe("StateView", () => {
 
             encodeMultiple(encoder, state, [client1]);
             assert.strictEqual(10, client1.state.item.amount);
-            assert.strictEqual(undefined, client1.state.item.fov);
+            assertUnset(client1.state.item, "fov");
 
             // add item to view & encode again
             client1.view.add(state.item, FOV_TAG);
@@ -371,8 +372,8 @@ describe("StateView", () => {
             client1.view.remove(state.item);
             encodeMultiple(encoder, state, [client1]);
 
-            assert.strictEqual(undefined, client1.state.item.amount);
-            assert.strictEqual(undefined, client1.state.item.fov);
+            assertUnset(client1.state.item, "amount");
+            assertUnset(client1.state.item, "fov");
 
             assertEncodeAllMultiple(encoder, state, [client1])
         });
@@ -400,15 +401,15 @@ describe("StateView", () => {
 
             encodeMultiple(encoder, state, [client1]);
             assert.strictEqual(10, client1.state.item.amount);
-            assert.strictEqual(undefined, client1.state.item.fov1);
-            assert.strictEqual(undefined, client1.state.item.fov2);
+            assertUnset(client1.state.item, "fov1");
+            assertUnset(client1.state.item, "fov2");
 
             // add item to view & encode again
             client1.view.add(state.item);
             encodeMultiple(encoder, state, [client1]);
             assert.strictEqual(10, client1.state.item.amount);
-            assert.strictEqual(undefined, client1.state.item.fov1);
-            assert.strictEqual(undefined, client1.state.item.fov2);
+            assertUnset(client1.state.item, "fov1");
+            assertUnset(client1.state.item, "fov2");
 
             state.item.fov1 = 20;
             state.item.fov2 = 30;
@@ -416,7 +417,7 @@ describe("StateView", () => {
             const encodedTag1 = encodeMultiple(encoder, state, [client1])[0];
             assert.strictEqual(10, client1.state.item.amount);
             assert.strictEqual(20, client1.state.item.fov1);
-            assert.strictEqual(undefined, client1.state.item.fov2);
+            assertUnset(client1.state.item, "fov2");
 
             client1.view.add(state.item, Tag.TWO);
             const encodedTag2 = encodeMultiple(encoder, state, [client1])[0];
@@ -466,9 +467,9 @@ describe("StateView", () => {
 
             const client1 = createClientWithView(state);
             encodeMultiple(encoder, state, [client1]);
-            assert.strictEqual(undefined, client1.state.item.amount);
-            assert.strictEqual(undefined, client1.state.item.fov1);
-            assert.strictEqual(undefined, client1.state.item.fov2);
+            assertUnset(client1.state.item, "amount");
+            assertUnset(client1.state.item, "fov1");
+            assertUnset(client1.state.item, "fov2");
 
             state.item.amount = undefined;
             state.item.fov1 = undefined;
@@ -484,9 +485,9 @@ describe("StateView", () => {
             const encoded = encodeMultiple(encoder, state, [client1])[0];
             // assert.deepStrictEqual([], Array.from(encoded));
 
-            assert.strictEqual(undefined, client1.state.item.amount);
-            assert.strictEqual(undefined, client1.state.item.fov1);
-            assert.strictEqual(undefined, client1.state.item.fov2);
+            assertUnset(client1.state.item, "amount");
+            assertUnset(client1.state.item, "fov1");
+            assertUnset(client1.state.item, "fov2");
 
             assertEncodeAllMultiple(encoder, state, [client1])
         });
@@ -1102,7 +1103,7 @@ describe("StateView", () => {
             encodeMultiple(encoder, state, [clientA, clientB]);
 
             assert.strictEqual(clientB.state.players.get("one").name, "Alice");
-            assert.strictEqual(clientB.state.players.get("one").secret, undefined);
+            assert.strictEqual(clientB.state.players.get("one").toJSON().secret, undefined);
 
             assertEncodeAllMultiple(encoder, state, [clientA, clientB]);
         });
@@ -1134,7 +1135,7 @@ describe("StateView", () => {
             encodeMultiple(encoder, state, [clientA, clientB]);
 
             assert.strictEqual(clientB.state.players.get("one").name, "Alice2");
-            assert.strictEqual(clientB.state.players.get("one").secret, undefined);
+            assert.strictEqual(clientB.state.players.get("one").toJSON().secret, undefined);
 
             assertEncodeAllMultiple(encoder, state, [clientA, clientB]);
         });
@@ -1164,7 +1165,7 @@ describe("StateView", () => {
             encodeMultiple(encoder, state, [client]);
 
             assert.strictEqual(client.state.players.get("one").name, "Alice3");
-            assert.strictEqual(client.state.players.get("one").secret, undefined);
+            assert.strictEqual(client.state.players.get("one").toJSON().secret, undefined);
 
             assertEncodeAllMultiple(encoder, state, [client]);
         });
@@ -1193,12 +1194,12 @@ describe("StateView", () => {
             encodeMultiple(encoder, state, [client]);
 
             assert.strictEqual(client.state.players.get("one").name, "Alice");
-            assert.strictEqual(client.state.players.get("one").secret, undefined);
+            assert.strictEqual(client.state.players.get("one").toJSON().secret, undefined);
 
             // the default remove() dropped the tag too
             player.secret = 100;
             encodeMultiple(encoder, state, [client]);
-            assert.strictEqual(client.state.players.get("one").secret, undefined);
+            assert.strictEqual(client.state.players.get("one").toJSON().secret, undefined);
             assertEncodeAllMultiple(encoder, state, [client]);
         });
 
@@ -1217,14 +1218,14 @@ describe("StateView", () => {
             client.view.add(player);
             encodeMultiple(encoder, state, [client]);
             assert.strictEqual(client.state.players.get("one").name, "Alice");
-            assert.strictEqual(client.state.players.get("one").secret, undefined);
+            assert.strictEqual(client.state.players.get("one").toJSON().secret, undefined);
 
             // re-add on a later tick, while dirty
             player.name = "Alice2";
             client.view.add(player);
             encodeMultiple(encoder, state, [client]);
             assert.strictEqual(client.state.players.get("one").name, "Alice2");
-            assert.strictEqual(client.state.players.get("one").secret, undefined);
+            assert.strictEqual(client.state.players.get("one").toJSON().secret, undefined);
 
             assertEncodeAllMultiple(encoder, state, [client]);
         });
@@ -1256,7 +1257,7 @@ describe("StateView", () => {
             clientB.view.add(vault); // default tag
             encodeMultiple(encoder, state, [clientA, clientB]);
 
-            assert.strictEqual(clientB.state.vaults.get("one")?.gold, undefined);
+            assert.strictEqual(clientB.state.vaults.get("one")?.toJSON().gold, undefined);
         });
     });
 
@@ -4672,9 +4673,9 @@ describe("StateView", () => {
 
             assert.notStrictEqual(client.state.parent, undefined);
             assert.notStrictEqual(client.state.parent.viewChild, undefined);
-            assert.strictEqual(client.state.parent.viewChild.x, undefined);
-            assert.strictEqual(client.state.parent.viewChild.y, undefined);
-            assert.strictEqual(client.state.parent.viewChild.z, undefined);
+            assert.strictEqual(client.state.parent.viewChild.toJSON().x, undefined);
+            assert.strictEqual(client.state.parent.viewChild.toJSON().y, undefined);
+            assert.strictEqual(client.state.parent.viewChild.toJSON().z, undefined);
         });
 
         it("should encode nested Schema wrapped in ArraySchema", () => {
@@ -5714,7 +5715,7 @@ describe("StateView", () => {
             client.state.decode(encoder.encodeView(client.view, it.offset, it));
             encoder.discardChanges();
 
-            assert.strictEqual(noView.f_62, undefined, "tagged field must not reach a view-less client");
+            assertUnset(noView, "f_62", "tagged field must not reach a view-less client");
             assert.strictEqual(noView.f_30, 7, "untagged field must reach a view-less client");
             assert.strictEqual((client.state as any).f_62, 9, "tagged field reaches the view");
             assert.strictEqual((client.state as any).f_30, 7, "untagged field reaches the view");
@@ -6713,7 +6714,7 @@ describe("StateView", () => {
                     players.forEach((p, i) => {
                         const decoded = client.state.players.get(`p${i}`);
                         assert.strictEqual(decoded.x, p.x, `client ${c} untagged field`);
-                        assert.strictEqual(decoded.gold, (tag & 1) ? p.gold : undefined, `client ${c} (tag ${tag}) gold at tick ${tick}`);
+                        assert.strictEqual(decoded.toJSON().gold, (tag & 1) ? p.gold : undefined, `client ${c} (tag ${tag}) gold at tick ${tick}`);
                         assert.strictEqual(decoded.secret, (tag & 2) ? p.secret : undefined, `client ${c} (tag ${tag}) secret at tick ${tick}`);
                     });
                 });
@@ -6746,7 +6747,7 @@ describe("StateView", () => {
             assert.strictEqual(clientA.state.players.get("p0").gold, 500);
             assert.strictEqual(clientA.state.players.get("p0").secret, undefined, "tag-1 client must not receive the tag-2 field");
             assert.strictEqual(clientB.state.players.get("p0").secret, "changed");
-            assert.strictEqual(clientB.state.players.get("p0").gold, undefined, "tag-2 client must not receive the tag-1 field");
+            assertUnset(clientB.state.players.get("p0"), "gold", "tag-2 client must not receive the tag-1 field");
             assert.strictEqual(clientC.state.players.get("p0").secret, "changed", "tag swapped to 2 mid-tick: gets the tag-2 field");
             assert.strictEqual(clientC.state.players.get("p0").gold, 0, "tag swapped to 2 mid-tick: no longer gets the tag-1 field");
 
@@ -6868,7 +6869,7 @@ describe("StateView", () => {
             let secret = 0;
             const make = (name: string) => new Player().assign({ name, secret: ++secret });
             const describePlayers = (players: Player[], visible?: Set<any>) => players.map((p) =>
-                (visible ? visible.has(p) : p.secret !== undefined) ? `${p.name}=${p.secret}` : p.name);
+                (visible ? visible.has(p) : p.toJSON().secret !== undefined) ? `${p.name}=${p.secret}` : p.name);
 
             // index writes only here: on a @view() array they leave the
             // replaced element behind regardless of sort()

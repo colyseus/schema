@@ -10,14 +10,20 @@ import type { ArrayLog } from "../ArrayLog.js";
 import { fieldOf } from "../EncodeDescriptor.js";
 import { KIND_ARRAY, KIND_MAP, KIND_SCHEMA } from "../../encoding/spec.js";
 import { Root, type Streamable } from "../Root.js";
-import { ChangeTree, type Ref, refTreeOf, setTree } from "../ChangeTree.js";
+import { ChangeTree, NEEDS_ENQUEUE, type Ref, refTreeOf, setTree } from "../ChangeTree.js";
 import { checkIsFiltered } from "./inheritedFlags.js";
 import { clearParents, hasParentTree } from "./parentChain.js";
 import { propagateNewChildToSubscribers } from "../subscriptions.js";
 
+/** `tree` belongs to `root` from now on: unless queued already, its next change has to enqueue it. */
+function bindRoot(tree: ChangeTree, root: Root): void {
+    tree.root = root;
+    if (tree.changesNode === undefined) tree.flags |= NEEDS_ENQUEUE;
+}
+
 export function setRoot(tree: ChangeTree, root: Root): void {
     if (tree.root !== undefined && tree.root !== root) adoptTree(tree, root);
-    tree.root = root;
+    bindRoot(tree, root);
 
     const isNewChangeTree = root.add(tree);
 
@@ -76,7 +82,7 @@ export function setParent(
 
     // skip if parent is already set
     if (root !== tree.root) {
-        tree.root = root;
+        bindRoot(tree, root);
         checkIsFiltered(tree, parent, parentIndex, isNewChangeTree);
     }
 
@@ -173,10 +179,9 @@ export function forEachChildWithCtx<C>(
     } else {
         const desc = tree.encDescriptor;
         const indexes = desc.refIndexes;
-        const values = tree.values;
         for (let i = 0, len = indexes.length; i < len; i++) {
             const index = indexes[i];
-            const value = fieldOf(desc, ref, values, index);
+            const value = fieldOf(desc, ref, tree, index);
             if (!value) { continue; }
             callback(ctx, refTreeOf(value), index);
         }
@@ -202,7 +207,7 @@ export function ensureTracked(child: ChangeTree): ChangeTree {
     // a tracked tree of another library copy misses `instanceof`: only the stub reads `isTracked === false`
     if (child instanceof ChangeTree || (child as any).isTracked !== false) return child;
     const ref: any = (child as any).ref;
-    const real = new ChangeTree(ref);
+    const real = new ChangeTree(ref, child as any); // the decoded fields stay
     if (!adopt(real, (child as any).refId)) real.needsRestage = true;
     if (real.encDescriptor.kind === KIND_MAP) {
         // the decoder keeps no `nextIndex` for maps: new keys go after every decoded wire index

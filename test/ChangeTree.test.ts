@@ -129,7 +129,7 @@ describe("ChangeTree", () => {
         decoded.decode(encoded.encode());
 
         assert.strictEqual(decoded.stringValue, "hello world");
-        assert.strictEqual(decoded.intValue, undefined);
+        assert.strictEqual(decoded.toJSON().intValue, undefined);
     });
 
     it("should not identify changes on untyped properties", () => {

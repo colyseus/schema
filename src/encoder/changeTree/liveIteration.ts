@@ -14,7 +14,7 @@
  */
 import { KIND_ARRAY, KIND_MAP, KIND_SCHEMA } from "../../encoding/spec.js";
 import type { ChangeTree } from "../ChangeTree.js";
-import { fieldOf } from "../EncodeDescriptor.js";
+import { ACCESS_NUMBER, fieldOf, hasNumber } from "../EncodeDescriptor.js";
 
 // Adapter that lets `forEachLive(cb)` delegate to `forEachLiveWithCtx(cb, _invokeNoCtx)` —
 // keeps the no-ctx path closure-free and shares one walker implementation.
@@ -39,17 +39,22 @@ export function forEachLiveWithCtx<C>(
         // (@patchOnly skips matter to the resync sweep — see
         // decoder/Resync.ts: absent-from-payload means never pruned.)
         const live = desc.liveIndexes;
-        const values = tree.values!;
-        if (desc.liveInValues) {
+        if (desc.liveStored) {
+            const slots = tree.slots!;
+            const access = desc.access;
             for (let k = 0, len = live.length; k < len; k++) {
                 const i = live[k];
-                const value = values[i];
+                if (access[i] === ACCESS_NUMBER) {
+                    if (hasNumber(tree, i)) cb(ctx, i);
+                    continue;
+                }
+                const value = slots[i];
                 if (value !== undefined && value !== null) cb(ctx, i);
             }
         } else {
             for (let k = 0, len = live.length; k < len; k++) {
                 const i = live[k];
-                const value = fieldOf(desc, ref, values, i);
+                const value = fieldOf(desc, ref, tree, i);
                 if (value !== undefined && value !== null) cb(ctx, i);
             }
         }

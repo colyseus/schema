@@ -26,7 +26,8 @@ export { InputEncoder } from "@colyseus/schema/input";
 `;
 
 // Encoder-only internals (as in bench/size.mjs); property names survive minification.
-const ENCODER_MARKERS = ["dirtyLow", "unreliableRecorder"];
+// (not `dirtyLow`: the field setters, which a client bundle keeps, mark it themselves)
+const ENCODER_MARKERS = ["changesNode", "unreliableRecorder"];
 
 const BUNDLERS: Record<string, (entry: string, outfile: string) => Promise<void>> = {
     // Vite's production pipeline: rollup tree-shaking, esbuild minification

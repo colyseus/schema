@@ -110,8 +110,16 @@ export const $reset = "~reset";
 export const $rev: unique symbol = Symbol.for("$rev");
 
 /**
- * Per-instance dense array holding field values by index.
- * Replaces per-field _fieldName shadow properties.
+ * Per-instance array of the NUMBER fields, by field index: `number`, the
+ * `int*` / `uint*` / `float*` types and `t.quantized()`, unless `.optional()`.
+ * An unset field holds `0`: whether it was ever set is a bit on the
+ * instance's tree. Every other field lives in {@link $slots}.
+ *
+ * Where a class declares two or more numbers that can hold a fraction next
+ * to other fields, this is an array of its own with unboxed-double elements
+ * (a fractional value costs no heap number); a class with fewer keeps ONE
+ * array under both symbols, and a class without number fields has none
+ * (see `EncodeDescriptor.valuesTemplate`).
  *
  * Real JS Symbol (not "~"-prefixed string) so plain assignment is safe —
  * symbols are non-enumerable to Object.keys / JSON.stringify / for-in,
@@ -119,6 +127,14 @@ export const $rev: unique symbol = Symbol.for("$rev");
  * and avoid the slow-path / dictionary-mode hazards that come with it.
  */
 export const $values: unique symbol = Symbol.for("$values");
+
+/**
+ * Per-instance array of the fields that are not number fields, by field
+ * index: strings, booleans, bigints, optional numbers, custom types and refs
+ * (`undefined` when unset). The same array as {@link $values} in some
+ * classes, absent in a class of number fields only.
+ */
+export const $slots: unique symbol = Symbol.for("$slots");
 
 /**
  * Brand for FieldBuilder instances so schema() can detect them.

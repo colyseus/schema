@@ -935,7 +935,7 @@ describe("ArraySchema 5.x behaviour (enableLegacyCompat)", () => {
             viewer.view.add(added);
             encodeMultiple(encoder, state, [viewer, other]);
 
-            const describe = (players: Player[]) => players.map((p) => p.secret === undefined ? p.name : `${p.name}=${p.secret}`);
+            const describe = (players: Player[]) => players.map((p) => p.toJSON().secret === undefined ? p.name : `${p.name}=${p.secret}`);
             assert.deepStrictEqual(describe(viewer.state.players), ["a", "z=4", "d"]);
             assert.deepStrictEqual(describe(other.state.players), ["a", "z", "d"]);
         });

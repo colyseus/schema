@@ -1,6 +1,7 @@
 import { Metadata } from "../../Metadata.js";
 import { NonFunctionNonPrimitivePropNames, NonFunctionPropNames, CollectionLike } from "../../types/HelperTypes.js";
 import { Ref, refIdOf, decodedRefIdOf } from "../../encoder/ChangeTree.js";
+import { valueIfSet } from "../../encoder/EncodeDescriptor.js";
 import { Decoder } from "../Decoder.js";
 import { DataChange } from "../DecodeOperation.js";
 import { OPERATION } from "../../encoding/spec.js";
@@ -277,7 +278,7 @@ export function getDecoderStateCallbacks<T extends Schema>(decoder: Decoder<T>):
                 // being dispatched will deliver the value anyway (#147)
                 if (
                     immediate &&
-                    (ref as any)[prop] !== undefined &&
+                    valueIfSet(ref, prop) !== undefined &&
                     !hasPendingChange(refIdOf(ref), prop)
                 ) {
                     callback((ref as any)[prop], undefined);
@@ -326,7 +327,7 @@ export function getDecoderStateCallbacks<T extends Schema>(decoder: Decoder<T>):
                         OPERATION.REPLACE,
                         () => {
                             properties.forEach((prop) =>
-                                targetObject[prop] = context.instance[prop])
+                                targetObject[prop] = valueIfSet(context.instance, prop))
                         }
                     );
                 }

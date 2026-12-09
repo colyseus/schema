@@ -1,6 +1,7 @@
 import * as assert from "assert";
 import { $changes, Schema, schema, t, type, fullStateOnly, patchOnly, ArraySchema, SchemaType } from "../src";
 import { getEncoder, getDecoder, createInstanceFromReflection } from "./Schema";
+import { assertUnset } from "./Schema";
 
 describe(".fullStateOnly() modifier (full state sync only, never a tick patch)", () => {
 
@@ -21,7 +22,7 @@ describe(".fullStateOnly() modifier (full state sync only, never a tick patch)",
         const tickDecoded = createInstanceFromReflection(state) as State;
         getDecoder(tickDecoded).decode(encoder.encode());
         assert.strictEqual(tickDecoded.dynamic, "hello");
-        assert.strictEqual(tickDecoded.config, undefined,
+        assertUnset(tickDecoded, "config",
             "@static field must not be emitted on per-tick encode");
 
         // Full-sync: includes `config`
@@ -235,8 +236,8 @@ describe(".fullStateOnly() modifier (full state sync only, never a tick patch)",
         const tickDecoded = createInstanceFromReflection(state) as any;
         getDecoder(tickDecoded).decode(encoder.encode());
         assert.strictEqual(tickDecoded.f0, 100, "dynamic field on tick");
-        assert.strictEqual(tickDecoded.f5, undefined, "static (bitmask) NOT on tick");
-        assert.strictEqual(tickDecoded.f33, undefined, "static (fallback) NOT on tick");
+        assertUnset(tickDecoded, "f5", "static (bitmask) NOT on tick");
+        assertUnset(tickDecoded, "f33", "static (fallback) NOT on tick");
 
         // Full-sync: all three appear.
         const fullDecoded = createInstanceFromReflection(state) as any;
@@ -254,8 +255,8 @@ describe(".fullStateOnly() modifier (full state sync only, never a tick patch)",
         const tickAfterMutation = createInstanceFromReflection(state) as any;
         getDecoder(tickAfterMutation).decode(encoder.encode());
         assert.strictEqual(tickAfterMutation.f0, 999, "dynamic mutation appears");
-        assert.strictEqual(tickAfterMutation.f5, undefined, "static (bitmask) mutation dropped");
-        assert.strictEqual(tickAfterMutation.f33, undefined, "static (fallback) mutation dropped");
+        assertUnset(tickAfterMutation, "f5", "static (bitmask) mutation dropped");
+        assertUnset(tickAfterMutation, "f33", "static (fallback) mutation dropped");
 
         encoder.discardChanges();
     });
@@ -280,7 +281,7 @@ describe("@fullStateOnly decorator (parity with the .fullStateOnly() builder cha
         const tickDecoded = createInstanceFromReflection(state) as State;
         getDecoder(tickDecoded).decode(encoder.encode());
         assert.strictEqual(tickDecoded.dynamic, "hello");
-        assert.strictEqual(tickDecoded.config, undefined,
+        assertUnset(tickDecoded, "config",
             "@fullStateOnly field must not be emitted on per-tick encode");
 
         // Full-sync: includes `config`

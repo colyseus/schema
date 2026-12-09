@@ -3,6 +3,7 @@ import { Reflection, type, Schema, MapSchema, ArraySchema } from "../src";
 import { deprecated } from "../src/annotations";
 import "./Schema";
 import { getEncoder, getDecoder, createInstanceFromReflection } from "./Schema";
+import { assertUnset } from "./Schema";
 
 describe("backwards/forwards compatibility", () => {
 
@@ -41,7 +42,7 @@ describe("backwards/forwards compatibility", () => {
         assert.strictEqual("Hello world", decodedStateV2.str);
 
         // fields the V1 peer doesn't know about keep their defaults
-        assert.strictEqual(undefined, decodedStateV2.countdown);
+        assertUnset(decodedStateV2, "countdown");
 
         // the shared portion of the tree must decode for real, not vacuously
         assert.deepStrictEqual(["one"], Array.from(decodedStateV2.map.keys()));

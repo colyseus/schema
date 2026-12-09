@@ -1,9 +1,9 @@
-import { $numFields, $values } from "../types/symbols.js";
+import { $changes, $numFields } from "../types/symbols.js";
 import { encode } from "../encoding/encode.js";
 import { endChunk, uvarint } from "../encoding/varint.js";
 import { OPERATION } from "../encoding/spec.js";
 import { Metadata } from "../Metadata.js";
-import { fieldOf, getEncodeDescriptor, type EncodeDescriptor } from "../encoder/EncodeDescriptor.js";
+import { fieldOf, getEncodeDescriptor, type EncodeDescriptor, type FieldStore } from "../encoder/EncodeDescriptor.js";
 import type { Schema } from "../Schema.js";
 
 /**
@@ -135,8 +135,8 @@ export class InputEncoder<T extends Schema = any> {
             }
             this._fields.push(i);
         }
-        this._sent = desc.valuesTemplate.slice();
-        this._next = desc.valuesTemplate.slice();
+        this._sent = Array.from({ length: numFields + 1 }, (): any => undefined);
+        this._next = this._sent.slice();
 
         if (this.mode === "unreliable") {
             this._slots = new Array(this.historySize);
@@ -203,9 +203,15 @@ export class InputEncoder<T extends Schema = any> {
      * and the inverse direction of `Schema#assign(source)`.
      */
     copyInto(target: T): void {
-        const src = (this.instance as any)[$values];
-        const dst = (target as any)[$values];
-        for (let i = 0, n = this._desc.numFields; i <= n; i++) dst[i] = src[i];
+        const from: FieldStore = (this.instance as any)[$changes], to: FieldStore = (target as any)[$changes];
+        // numbers, every other field, then which numbers hold a value
+        const values = from.values!, toValues = to.values!;
+        for (let i = 0; i < values.length; i++) toValues[i] = values[i];
+        const slots = from.slots!, toSlots = to.slots!;
+        // (one array for both where the class has few numbers: copied already)
+        if (slots !== values) for (let i = 0; i < slots.length; i++) toSlots[i] = slots[i];
+        to.hasLow = from.hasLow;
+        to.hasHigh = from.hasHigh;
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -231,7 +237,7 @@ export class InputEncoder<T extends Schema = any> {
     private _writeDelta(buffer: Uint8Array): number {
         const desc = this._desc;
         const ref: any = this.instance;
-        const values = ref[$values];
+        const tree = ref[$changes];
         const fields = this._fields;
         const encoders = desc.encoders;
         const sent = this._sent;
@@ -244,7 +250,7 @@ export class InputEncoder<T extends Schema = any> {
 
         for (let k = 0; k < fields.length; k++) {
             const index = fields[k];
-            let value = fieldOf(desc, ref, values, index);
+            let value = fieldOf(desc, ref, tree, index);
             if (value === null) value = undefined; // null clears the field, like the setter
             next[index] = value;
 

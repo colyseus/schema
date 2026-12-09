@@ -89,7 +89,7 @@ describe("Reflection", () => {
         assert.strictEqual(stateReflected.arrayOfPlayers, undefined);
         assert.strictEqual(stateReflected.mapOfPlayers, undefined);
         assert.strictEqual(stateReflected.player, undefined);
-        assert.strictEqual(stateReflected.fieldNumber, undefined);
+        assert.strictEqual(stateReflected.toJSON().fieldNumber, undefined);
         assert.strictEqual(stateReflected.fieldString, undefined);
     });
 
