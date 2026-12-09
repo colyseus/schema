@@ -90,7 +90,7 @@ export interface EncodeDescriptor {
      */
     viewInheritFields: number[] | undefined;
 
-    /** An attached instance was already checked for fields shadowing their accessors (see `warnShadowedAccessor`). */
+    /** The only mutable field: `Root.add` sets it once an instance of the class was checked for fields shadowing their accessors. */
     accessorsChecked: boolean;
 }
 

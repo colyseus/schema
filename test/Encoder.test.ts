@@ -37,6 +37,10 @@ describe("Encoder", () => {
         decodedState.decode(state.encode());
     });
 
+    // what `useDefineForClassFields: true` emits for a class field
+    const defineField = <T extends object>(ref: T, field: string, value: unknown) =>
+        Object.defineProperty(ref, field, { value, writable: true, enumerable: true, configurable: true });
+
     it("should throw a clear error when a root field is an own property (useDefineForClassFields)", () => {
         class Item extends Schema {
             @type("string") name: string;
@@ -45,9 +49,7 @@ describe("Encoder", () => {
             @type({ map: Item }) items = new MapSchema<Item>();
         }
 
-        // what `useDefineForClassFields: true` emits for a class field
-        const state = new GameState();
-        Object.defineProperty(state, "items", { value: new MapSchema<Item>(), writable: true, enumerable: true, configurable: true });
+        const state = defineField(new GameState(), "items", new MapSchema<Item>());
 
         const expected = /GameState\.items is an own property.*"useDefineForClassFields": false/;
         assert.throws(() => new Encoder(state), expected);
@@ -63,7 +65,7 @@ describe("Encoder", () => {
         class Hero extends Schema {
             @type({ map: Inventory }) stash = new MapSchema<Inventory>();
         }
-        const shadowed = () => Object.defineProperty(new Inventory(), "gold", { value: 1, writable: true, enumerable: true, configurable: true });
+        const shadowed = () => defineField(new Inventory(), "gold", 1);
 
         const hero = new Hero();
         new Encoder(hero);

@@ -3,7 +3,7 @@ import type { CollectionSchema } from "../types/custom/CollectionSchema.js";
 import type { MapSchema } from "../types/custom/MapSchema.js";
 import type { SetSchema } from "../types/custom/SetSchema.js";
 import type { ArraySchema } from "../types/custom/ArraySchema.js";
-import type { ChangeTree, Ref } from "../encoder/ChangeTree.js";
+import type { Ref } from "../encoder/ChangeTree.js";
 import { $descriptors } from "../types/symbols.js";
 
 export class EncodeSchemaError extends Error {}
@@ -83,9 +83,8 @@ export function assertNoShadowedAccessor(ref: any) {
     if (message !== undefined) { throw new EncodeSchemaError(message); }
 }
 
-// once per class; a throw here would leave the attach half-done
-export function warnShadowedAccessor(tree: ChangeTree) {
-    tree.encDescriptor.accessorsChecked = true;
-    const message = findShadowedAccessor(tree.ref);
+// a throw here would leave the attach half-done
+export function warnShadowedAccessor(ref: any) {
+    const message = findShadowedAccessor(ref);
     if (message !== undefined) { console.warn(message); }
 }

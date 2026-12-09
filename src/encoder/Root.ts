@@ -189,7 +189,8 @@ export class Root {
         // *enumerable* own Symbols, so we keep defineProperty(enumerable:false)
         // to keep $refId hidden from deep-equal comparisons in tests.
         if (ref[$refId] === undefined) {
-            if (!changeTree.encDescriptor.accessorsChecked) { warnShadowedAccessor(changeTree); }
+            const desc = changeTree.encDescriptor;
+            if (!desc.accessorsChecked) { desc.accessorsChecked = true; warnShadowedAccessor(ref); } // once per class
             $refIdDescriptor.value = this.nextUniqueId++;
             Object.defineProperty(ref, $refId, $refIdDescriptor);
         }
