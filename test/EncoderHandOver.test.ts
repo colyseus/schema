@@ -54,6 +54,24 @@ describe("Encoder hand-over", () => {
         });
     }
 
+    it("a previous Encoder that ends its tick later leaves the new one's changes alone", () => {
+        const state = new State();
+        state.m.set("a", new Leaf().assign({ value: 1 }));
+        const previous = new Encoder(state);
+        previous.encode(); // not discarded: its queue still holds every tree
+
+        const tick = connect(new Encoder(state));
+
+        state.m.get("a")!.value = 2;
+        state.n = 3;
+        assert.strictEqual(previous.hasChanges, false, "the trees left the previous Encoder's queue");
+        previous.discardChanges();
+        tick("changes made before the previous Encoder discarded");
+
+        state.m.get("a")!.value = 4;
+        tick("and after");
+    });
+
     for (const drained of [true, false]) {
         it(`new instances get fresh refIds (previous Encoder ${drained ? "drained" : "left with changes"})`, () => {
             const state = new State();

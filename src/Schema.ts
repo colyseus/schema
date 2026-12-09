@@ -490,13 +490,9 @@ export class Schema<C = any> implements IRef {
         const rootChangeTree = refTreeOf(ref);
 
         if (changeSet === "changes") {
-            let current = rootChangeTree.root.changes?.next;
-            while (current) {
-                if (current.changeTree) {
-                    encodeOrder.push(current.changeTree.refId);
-                }
-                current = current.next;
-            }
+            const queue = rootChangeTree.root.changes;
+            const queued = queue.dense();
+            for (let i = 0; i < queue.length; i++) encodeOrder.push(queued[i].refId);
             return encodeOrder;
         }
 

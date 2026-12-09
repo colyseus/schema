@@ -48,7 +48,7 @@ describe("SchemaPool", () => {
         assert.strictEqual(ct.extraParents, undefined);
         assert.strictEqual(ct.isNew, true, "must be re-armed as IS_NEW");
         assert.strictEqual(ct.has(), false, "dirty bucket must be empty");
-        assert.strictEqual(ct.changesNode, undefined);
+        assert.strictEqual(ct.queueAt, -1, "must be out of the change queue");
         assert.strictEqual(ct.visibleViews, undefined);
         assert.strictEqual(ct.tagViews, undefined);
         assert.strictEqual(ct.subscribedViews, undefined);

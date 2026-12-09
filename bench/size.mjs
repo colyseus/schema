@@ -40,7 +40,7 @@ const CLIENT_IMPORTS = [
 
 // Encoder-only internals: none of them may reach a client bundle.
 // (not `dirtyLow`: the field setters, which a client bundle keeps, mark it themselves)
-const CLIENT_FORBIDDEN = ["changesNode", "unreliableRecorder", "Encoder.BUFFER_SIZE"];
+const CLIENT_FORBIDDEN = ["enqueueChangeTree", "unreliableRecorder", "Encoder.BUFFER_SIZE"];
 
 const q = (p) => JSON.stringify(p.replace(/\\/g, "/"));
 // `inputEntry` is undefined for a build without the `/input` subpath (older snapshots)

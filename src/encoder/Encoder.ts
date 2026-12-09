@@ -7,7 +7,7 @@ import { Reflection, populateReflection } from "../Reflection.js";
 import { Metadata } from "../Metadata.js";
 import { Root, type Streamable } from "./Root.js";
 import type { StateView } from "./StateView.js";
-import { IS_FILTERED, IS_NEW, type ChangeTree, type ChangeTreeList, type ChangeTreeNode, refTreeOf } from "./ChangeTree.js";
+import { IS_FILTERED, IS_NEW, type ChangeQueue, type ChangeTree, refTreeOf } from "./ChangeTree.js";
 import type { SchemaChangeRecorder } from "./ChangeRecorder.js";
 import { type KeyedRecorder, keyedValueAt } from "./KeyedRecorder.js";
 import { forEachLiveWithCtx } from "./changeTree/liveIteration.js";
@@ -104,19 +104,6 @@ function entriesShareVisibility(tree: ChangeTree, rec: KeyedRecorder): boolean {
         if (child !== undefined) return child.isVisibilitySharedWithParent;
     }
     return false;
-}
-
-/** End the tick for every tree in `list`: reset recorders, release queue nodes. */
-function discardQueue(root: Root, list: ChangeTreeList): void {
-    let current = list.next;
-    while (current) {
-        const next = current.next;
-        current.changeTree.endEncode(); // clears changesNode internally
-        root.releaseNode(current);
-        current = next;
-    }
-    list.next = undefined;
-    list.tail = undefined;
 }
 
 /**
@@ -554,9 +541,10 @@ export class Encoder<T extends Schema = any> {
         const grantable = this._grantableViews;
         const visited = this._grantVisited;
 
-        let current: ChangeTreeList | ChangeTreeNode = this.root.changes;
-        while (current = current.next) {
-            const tree = (current as ChangeTreeNode).changeTree;
+        const queue = this.root.changes;
+        const queued = queue.dense();
+        for (let q = 0; q < queue.length; q++) {
+            const tree = queued[q];
             if (!tree.has()) continue;
             const desc = tree.encDescriptor;
             let include = tree.isFiltered;
@@ -716,9 +704,10 @@ export class Encoder<T extends Schema = any> {
     }
 
     private _encodeUnreliableQueue(f: Frame): void {
-        let current: ChangeTreeList | ChangeTreeNode = this.root.unreliableChanges;
-        while (current = current.next) {
-            const tree = (current as ChangeTreeNode).changeTree;
+        const queue = this.root.unreliableChanges;
+        const queued = queue.dense();
+        for (let q = 0; q < queue.length; q++) {
+            const tree = queued[q];
             const rec = tree.unreliableRecorder as SchemaChangeRecorder | undefined;
             if (rec === undefined || !rec.has()) continue;
             if (f.hasView && !f.view!.isChangeTreeVisible(tree)) continue;
@@ -916,23 +905,13 @@ export class Encoder<T extends Schema = any> {
 
     discardChanges(): void {
         this.root.encodeEpoch++;
-        discardQueue(this.root, this.root.changes);
+        this.root.changes.drain();
         this._tickPrepared = false;
         releaseFrames(); // here, not per pass: a call in `encode()` costs inlining budget on the hot chain
     }
 
     discardUnreliableChanges(): void {
-        const list = this.root.unreliableChanges;
-        let current = list.next;
-        const root = this.root;
-        while (current) {
-            const next = current.next;
-            current.changeTree.endEncodeUnreliable(); // clears unreliableChangesNode internally
-            root.releaseNode(current);
-            current = next;
-        }
-        list.next = undefined;
-        list.tail = undefined;
+        this.root.unreliableChanges.drain();
     }
 
     /**
@@ -942,7 +921,7 @@ export class Encoder<T extends Schema = any> {
      */
     get hasChanges(): boolean {
         const root = this.root;
-        return root.changes.next !== undefined || (root.streamTrees.size !== 0 && this._hasStreamBacklog());
+        return root.changes.size !== 0 || (root.streamTrees.size !== 0 && this._hasStreamBacklog());
     }
 
     private _hasStreamBacklog(): boolean {
@@ -957,7 +936,7 @@ export class Encoder<T extends Schema = any> {
     }
 
     get hasUnreliableChanges(): boolean {
-        return this.root.unreliableChanges.next !== undefined;
+        return this.root.unreliableChanges.size !== 0;
     }
 
     /** Join the `[shared, view]` pair into one buffer (tests / single-buffer transports). */
@@ -1035,10 +1014,12 @@ class RunSlots {
 
 const _slots = /*#__PURE__*/ new RunSlots();
 
-/** Is there a tree of this shape among the next `RUN_PEEK` of the queue? */
-function peekShape(node: ChangeTreeNode | undefined, desc: unknown, low: number): boolean {
-    for (let k = 0; node !== undefined && k < RUN_PEEK; k++, node = node.next) {
-        if (node.changeTree.encDescriptor === desc && node.changeTree.dirtyLow === low) return true;
+/** Is there a tree of this shape among the `RUN_PEEK` of the queue from `from` on? */
+function peekShape(queued: ChangeTree[], from: number, length: number, desc: unknown, low: number): boolean {
+    const end = (from + RUN_PEEK < length) ? from + RUN_PEEK : length;
+    for (let k = from; k < end; k++) {
+        const tree = queued[k];
+        if (tree.encDescriptor === desc && tree.dirtyLow === low) return true;
     }
     return false;
 }
@@ -1126,13 +1107,14 @@ function viewRun(f: Frame, trees: ChangeTree[], seq: number[], s: number, seqLen
  * per tree). Returns how many dirty filtered trees it skipped into `skipped`
  * (when given).
  */
-function encodeQueue(f: Frame, queue: ChangeTreeList, skipped: ChangeTree[] | undefined): number {
+function encodeQueue(f: Frame, queue: ChangeQueue, skipped: ChangeTree[] | undefined): number {
     let nSkipped = 0;
     const slots = _slots;
     slots.open = 0;
-    let current: ChangeTreeList | ChangeTreeNode = queue;
-    while (current = current.next) {
-        const tree = (current as ChangeTreeNode).changeTree;
+    const queued = queue.dense();
+    const length = queue.length; // (nothing joins the queue during a pass)
+    for (let q = 0; q < length; q++) {
+        const tree = queued[q];
         if (tree._fullSyncGen === f.genB) continue;
         const flags = tree.flags;
         if ((flags & IS_FILTERED) !== 0) { // every op of a filtered tree belongs to the view pass
@@ -1152,27 +1134,23 @@ function encodeQueue(f: Frame, queue: ChangeTreeList, skipped: ChangeTree[] | un
                 slots.items[slot][slots.count[slot]++] = tree;
                 continue;
             }
-            let node: ChangeTreeNode | undefined = (current as ChangeTreeNode).next;
             const desc = tree.encDescriptor;
             const low = tree.dirtyLow;
-            // (`node !== undefined`: a lone or last tree skips even the call)
-            if (node !== undefined && peekShape(node, desc, low) && runEligible(tree) && f.context.getTypeId(tree.ref.constructor) !== undefined) {
-                let n = 0;
-                while (node !== undefined && node.changeTree._fullSyncGen !== f.genB && (node.changeTree.flags & IS_FILTERED) === 0 && runContinues(tree, node.changeTree)) {
-                    n++;
-                    node = node.next;
-                }
-                if (n > 0 && !peekShape(node, desc, low)) {
+            // (`q + 1 < length`: a lone or last tree skips even the call)
+            if (q + 1 < length && peekShape(queued, q + 1, length, desc, low) && runEligible(tree) && f.context.getTypeId(tree.ref.constructor) !== undefined) {
+                let end = q + 1; // one past the adjacent members
+                while (end < length && queued[end]._fullSyncGen !== f.genB && (queued[end].flags & IS_FILTERED) === 0 && runContinues(tree, queued[end])) end++;
+                if (end > q + 1 && !peekShape(queued, end, length, desc, low)) {
                     // adjacent members and nothing further on: straight into the buffer
                     enterFrame(f, tree);
-                    openRun(f, tree, n);
-                    for (let k = 0; k < n; k++) {
-                        current = (current as ChangeTreeNode).next!;
-                        const member = (current as ChangeTreeNode).changeTree;
+                    openRun(f, tree, end - q - 1);
+                    for (let k = q + 1; k < end; k++) {
+                        const member = queued[k];
                         if ((member.flags & IS_NEW) !== 0) member._fullSyncGen = f.genB;
                         addRunMember(f, member);
                     }
                     endRun(f);
+                    q = end - 1; // the members are done
                     continue;
                 }
                 if (slots.take(tree)) continue;

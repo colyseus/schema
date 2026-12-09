@@ -1,5 +1,5 @@
 import { TypeContext } from "../types/TypeContext.js";
-import { ChangeTree, ChangeTreeList, createChangeTreeList, NEEDS_ENQUEUE, PENDING_FILTER_REFRESH, type ChangeTreeNode } from "./ChangeTree.js";
+import { ChangeQueue, ChangeTree, NEEDS_ENQUEUE, PENDING_FILTER_REFRESH } from "./ChangeTree.js";
 import { $changes, $refId } from "../types/symbols.js";
 import { RefTable } from "../RefTable.js";
 import { spliceOne } from "../types/utils.js";
@@ -43,12 +43,31 @@ function _removeChildCb(ctx: RemoveCtx, child: ChangeTree, _index: any): void {
     }
 }
 
+/**
+ * Keep `tree` behind `parent` in `queue`, where both are queued: the decoder
+ * has to meet the parent's ADD first.
+ *
+ * Out of order, it goes to the very back: behind `parent` AND every other
+ * queued parent of a multi-referenced instance — placing it right after the
+ * *primary* parent could put it ahead of a 2nd/3rd parent.
+ * (`recursivelyMoveNextToParent` visits pre-order, so a moved subtree
+ * re-serializes parent-first behind it.)
+ */
+function moveBehind(queue: ChangeQueue, tree: ChangeTree, parent: ChangeTree): void {
+    const at = queue.placeOf(tree);
+    if (at === -1) return;
+    const parentAt = queue.placeOf(parent);
+    // (places only grow along the queue: an exact "already behind" test, no scan)
+    if (parentAt === -1 || at >= parentAt) return;
+    queue.moveToTail(tree);
+}
+
 const _movedToTail = /*#__PURE__*/ new Set<ChangeTree>();
 
 function moveSubtreeToTailVisit(root: Root, tree: ChangeTree): void {
     if (_movedToTail.has(tree)) return; // cyclic instance graphs
     _movedToTail.add(tree);
-    root.moveToTail(tree);
+    root.changes.moveToTail(tree);
     tree.forEachChildWithCtx(root, moveSubtreeToTailVisit);
 }
 
@@ -75,7 +94,7 @@ export class Root {
      * walks this queue; per-view encodeView() walks it too (filtering at
      * emission time via tree.isFiltered + per-field @view tag).
      */
-    changes: ChangeTreeList = createChangeTreeList();
+    changes = new ChangeQueue();
 
     /**
      * Queue of all ChangeTrees with unreliable dirty state. Walked by
@@ -83,7 +102,7 @@ export class Root {
      * in both queues when the Schema has both reliable and unreliable
      * fields dirty at the same time.
      */
-    unreliableChanges: ChangeTreeList = createChangeTreeList();
+    unreliableChanges = new ChangeQueue(true);
 
     /**
      * Trees whose parent-edge set changed this tick (instance sharing
@@ -100,13 +119,6 @@ export class Root {
         tree.flags |= PENDING_FILTER_REFRESH;
         this.pendingFilterRefresh.push(tree);
     }
-
-    /**
-     * Free-list of ChangeTreeNode objects. Both queues share this pool —
-     * a node carries no queue affinity, only `{ changeTree, prev, next, position }`.
-     * Reusing nodes turns ~1,250 per-tick allocations (in bench) into 0.
-     */
-    private _nodePool: ChangeTreeNode[] = [];
 
     /**
      * View ID allocator for StateView visibility bitmaps on ChangeTree.
@@ -331,160 +343,34 @@ export class Root {
         _movedToTail.clear();
     }
 
-    /** Move `tree` to the back of the change queue, if queued. */
-    moveToTail(tree: ChangeTree): void {
-        const node = tree.changesNode;
-        if (node !== undefined) this._moveToTail(this.changes, node);
-    }
-
     recursivelyMoveNextToParent(changeTree: ChangeTree) {
         this.moveNextToParent(changeTree);
         changeTree.forEachChild((child, _) => this.recursivelyMoveNextToParent(child));
     }
 
     moveNextToParent(changeTree: ChangeTree): void {
-        if (changeTree.changesNode) {
-            this._moveNextToParentInList(this.changes, changeTree, changeTree.changesNode, "changesNode");
-        }
-        if (changeTree.aux?.unreliableChangesNode) {
-            this._moveNextToParentInList(this.unreliableChanges, changeTree, changeTree.aux!.unreliableChangesNode!, "unreliableChangesNode");
-        }
-    }
-
-    private _moveNextToParentInList(
-        changeSet: ChangeTreeList,
-        changeTree: ChangeTree,
-        node: ChangeTreeNode,
-        nodeField: "changesNode" | "unreliableChangesNode",
-    ): void {
         const parentTree = changeTree.parentTree;
         if (parentTree === undefined) return;
-
-        const parentNode = parentTree[nodeField];
-        if (!parentNode || parentNode === node) return;
-
-        // Positions are strictly increasing along the list, so this is an
-        // exact O(1) "is child already after parent" test — no queue scan.
-        if (node.position > parentNode.position) return;
-
-        // Re-append at the tail: after `parentNode` AND after every other
-        // queued parent of a multi-referenced instance — relinking next to
-        // the *primary* parent could jump the child ahead of a 2nd/3rd
-        // parent whose ADD the decoder must see first.
-        // (`recursivelyMoveNextToParent` visits pre-order, so a moved
-        // subtree re-serializes parent-first behind it.)
-        this._moveToTail(changeSet, node);
+        moveBehind(this.changes, changeTree, parentTree);
+        if (changeTree.aux !== undefined) moveBehind(this.unreliableChanges, changeTree, parentTree);
     }
 
-    /** Unlink `node` and re-append it with a fresh max position (the order stays append-only). */
-    private _moveToTail(changeSet: ChangeTreeList, node: ChangeTreeNode): void {
-        if (changeSet.tail === node) return;
-
-        // Remove node from current position
-        if (node.prev) {
-            node.prev.next = node.next;
-        } else {
-            changeSet.next = node.next;
-        }
-
-        if (node.next) {
-            node.next.prev = node.prev;
-        } else {
-            changeSet.tail = node.prev;
-        }
-
-        node.prev = changeSet.tail;
-        node.next = undefined;
-        changeSet.tail!.next = node; // not the tail, so the list holds another node
-        changeSet.tail = node;
-        node.position = changeSet.nextPosition++;
+    /** Queue `changeTree` for the next reliable encode, unless it is queued already. */
+    public enqueueChangeTree(changeTree: ChangeTree): void {
+        if (changeTree.queueAt === -1) changeTree.enqueue();
     }
 
-    public enqueueChangeTree(
-        changeTree: ChangeTree,
-        existingNode = changeTree.changesNode
-    ) {
-        if (existingNode) { return; }
-        changeTree.changesNode = this._appendToList(this.changes, changeTree);
-        changeTree.flags &= ~NEEDS_ENQUEUE;
-    }
-
-    public enqueueUnreliable(
-        changeTree: ChangeTree,
-        existingNode = changeTree.unreliableChangesNode
-    ) {
-        if (existingNode) { return; }
-        changeTree.unreliableChangesNode = this._appendToList(this.unreliableChanges, changeTree);
-    }
-
-    private _appendToList(list: ChangeTreeList, changeTree: ChangeTree): ChangeTreeNode {
-        const pool = this._nodePool;
-        let node: ChangeTreeNode;
-        if (pool.length > 0) {
-            node = pool.pop()!;
-            node.changeTree = changeTree;
-            node.next = undefined;
-            node.prev = undefined;
-        } else {
-            node = { changeTree, next: undefined, prev: undefined, position: 0 };
-        }
-        if (!list.next) {
-            list.nextPosition = 0; // list drained — restart sequence (stays SMI)
-            list.next = node;
-            list.tail = node;
-        } else {
-            node.prev = list.tail;
-            list.tail!.next = node;
-            list.tail = node;
-        }
-        node.position = list.nextPosition++;
-        return node;
-    }
-
-    /**
-     * Release a detached node back to the free-list. Caller must have
-     * already unlinked it from any list and cleared the changeTree's
-     * pointer to it. Clears `changeTree`/`prev`/`next` so the pool
-     * doesn't retain references through the GC root.
-     */
-    public releaseNode(node: ChangeTreeNode): void {
-        node.changeTree = undefined!;
-        node.prev = undefined;
-        node.next = undefined;
-        this._nodePool.push(node);
+    public enqueueUnreliable(changeTree: ChangeTree): void {
+        if (changeTree.unreliableAt === -1) this.unreliableChanges.push(changeTree);
     }
 
     public removeFromQueue(changeTree: ChangeTree): boolean {
-        return this._removeNode(this.changes, changeTree, changeTree.changesNode, "changesNode");
+        if (!this.changes.remove(changeTree)) return false;
+        if (changeTree.root !== undefined) changeTree.flags |= NEEDS_ENQUEUE;
+        return true;
     }
 
     public removeFromUnreliableQueue(changeTree: ChangeTree): boolean {
-        return this._removeNode(this.unreliableChanges, changeTree, changeTree.aux?.unreliableChangesNode, "unreliableChangesNode");
-    }
-
-    private _removeNode(
-        changeSet: ChangeTreeList,
-        changeTree: ChangeTree,
-        node: ChangeTreeNode | undefined,
-        nodeField: "changesNode" | "unreliableChangesNode",
-    ): boolean {
-        if (!node || node.changeTree !== changeTree) return false;
-
-        if (node.prev) {
-            node.prev.next = node.next;
-        } else {
-            changeSet.next = node.next;
-        }
-
-        if (node.next) {
-            node.next.prev = node.prev;
-        } else {
-            changeSet.tail = node.prev;
-        }
-
-        changeTree[nodeField] = undefined;
-        if (nodeField === "changesNode" && changeTree.root !== undefined) changeTree.flags |= NEEDS_ENQUEUE;
-        this.releaseNode(node);
-        return true;
+        return this.unreliableChanges.remove(changeTree);
     }
 }

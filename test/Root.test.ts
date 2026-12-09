@@ -1,6 +1,7 @@
 import * as assert from "assert";
 
 import { $changes, Encoder, MapSchema, Reflection, Schema, type } from "../src";
+import { NEEDS_ENQUEUE } from "../src/encoder/ChangeTree";
 import { assertRefParity } from "./Schema";
 
 describe("Encoder Root", () => {
@@ -57,21 +58,25 @@ describe("Encoder Root", () => {
         const sentinel = new Leaf().assign({ value: 99 });
         state.noise.set("sentinel", sentinel);
 
-        const sentinelNode = sentinel[$changes].changesNode!;
-        assert.ok(sentinelNode, "sentinel must be queued");
+        const queue = encoder.root.changes;
+        assert.notStrictEqual(sentinel[$changes].queueAt, -1, "sentinel must be queued");
 
-        let sentinelReads = 0;
-        let sentinelNext = sentinelNode.next;
-        Object.defineProperty(sentinelNode, "next", {
-            configurable: true,
-            get() { sentinelReads++; return sentinelNext; },
-            set(value) { sentinelNext = value; },
+        // count every read of a queued entry while the subtree is repositioned
+        let entryReads = 0;
+        const items = queue.items;
+        queue.items = new Proxy(items, {
+            get(target, key, receiver) {
+                if (typeof key === "string" && /^\d+$/.test(key)) entryReads++;
+                return Reflect.get(target, key, receiver);
+            },
         });
 
         // drops refCount to 1 -> recursivelyMoveNextToParent over the subtree
         state.actors.delete("shared");
 
-        assert.strictEqual(sentinelReads, 0, "queue scan must not walk to the tail");
+        queue.items = items;
+        assert.strictEqual(entryReads, 0, "repositioning must not scan the queue");
+        assert.ok(shared[$changes].queueAt > sentinel[$changes].queueAt, "the subtree moved behind the tail");
 
         decoder.decode(encoder.encode());
         assert.strictEqual(decoder.state.actors.has("shared"), false);
@@ -144,25 +149,25 @@ describe("Encoder Root", () => {
         }
 
         // Structural invariants the O(1) "is child after parent" test rests
-        // on: positions strictly increase along the list, pointers are
-        // consistent, and each node is owned by the tree that points at it.
+        // on: a queued tree's place is its index in the queue (so places
+        // strictly increase along it), each entry is owned by the tree that
+        // points at it, and the queue's size counts the entries it holds.
         function assertQueueInvariants(encoder: Encoder, ctx: string) {
-            for (const field of ["changesNode", "unreliableChangesNode"] as const) {
-                const list = field === "changesNode" ? encoder.root.changes : encoder.root.unreliableChanges;
-                let node = list.next;
-                let prev: typeof node;
-                while (node) {
-                    if (prev) {
-                        assert.ok(node.position > prev.position, `${ctx}: position not strictly increasing`);
-                        assert.strictEqual(node.prev, prev, `${ctx}: broken prev pointer`);
-                    } else {
-                        assert.strictEqual(node.prev, undefined, `${ctx}: head has a prev`);
-                    }
-                    assert.strictEqual(node.changeTree[field], node, `${ctx}: node not owned by its tree`);
-                    prev = node;
-                    node = node.next;
+            for (const field of ["queueAt", "unreliableAt"] as const) {
+                const queue = field === "queueAt" ? encoder.root.changes : encoder.root.unreliableChanges;
+                let live = 0;
+                queue.items.forEach((tree, at) => {
+                    if (tree === undefined) return; // left, or moved to the back
+                    live++;
+                    assert.strictEqual(tree[field], at, `${ctx}: entry not owned by its tree`);
+                });
+                assert.strictEqual(queue.size, live, `${ctx}: size out of step`);
+                for (const tree of encoder.root.changeTrees.values()) {
+                    const at = tree[field];
+                    if (at !== -1) assert.strictEqual(queue.items[at], tree, `${ctx}: tree points at a place it does not hold`);
+                    // an attached tree out of the reliable queue joins it on its next change
+                    if (field === "queueAt") assert.strictEqual((tree.flags & NEEDS_ENQUEUE) !== 0, at === -1, `${ctx}: NEEDS_ENQUEUE out of step`);
                 }
-                assert.strictEqual(list.tail, prev, `${ctx}: tail pointer stale`);
             }
         }
 

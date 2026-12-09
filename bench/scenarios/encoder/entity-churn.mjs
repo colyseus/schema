@@ -1,5 +1,5 @@
 // Entity add/remove churn over a 100-player map: delete 10, encode, re-add 10,
-// encode (bench_bloat M7 — exercises Root linked list + refId pool).
+// encode (bench_bloat M7 — exercises the Root's change queue + refId pool).
 import { buildBloatState, makeBloatPlayer, codecOf, withCodecs } from "../../lib/fixtures.mjs";
 
 export default {

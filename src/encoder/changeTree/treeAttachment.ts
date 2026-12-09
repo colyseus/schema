@@ -18,7 +18,7 @@ import { propagateNewChildToSubscribers } from "../subscriptions.js";
 /** `tree` belongs to `root` from now on: unless queued already, its next change has to enqueue it. */
 function bindRoot(tree: ChangeTree, root: Root): void {
     tree.root = root;
-    if (tree.changesNode === undefined) tree.flags |= NEEDS_ENQUEUE;
+    if (tree.queueAt === -1) tree.flags |= NEEDS_ENQUEUE;
 }
 
 export function setRoot(tree: ChangeTree, root: Root): void {
@@ -39,16 +39,18 @@ export function setRoot(tree: ChangeTree, root: Root): void {
  * A tree moving to another Encoder's Root (`room.state = state` builds a new
  * Encoder over the same instances) sheds what was scoped to the previous
  * one: its pass stamp reads as "inlined already" to the new Root's passes,
- * its queue node makes `enqueueChangeTree` skip it, and its view slots and
+ * it still holds a place in that Root's queue, and its view slots and
  * stream backlogs name the previous Root's StateViews, whose ids the new
  * Root hands out again.
  */
 function adoptTree(tree: ChangeTree, root: Root): void {
     tree._fullSyncGen = 0;
-    tree.changesNode = undefined;
+    // (out of the previous Root's queues, which would go on moving and ending this tree)
+    const previous = tree.root!;
+    previous.changes.remove(tree);
+    previous.unreliableChanges.remove(tree);
     tree.dropViewState();
     const aux = tree.aux;
-    if (aux !== undefined) aux.unreliableChangesNode = undefined;
     if (tree.isStreamCollection) {
         const stream = tree.ref as unknown as Streamable;
         const st = stream._stream;

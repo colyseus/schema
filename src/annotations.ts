@@ -1,6 +1,6 @@
 import "./symbol.shim.js";
 import { Schema } from './Schema.js';
-import { treeOf, refTreeOf, SLOW_CHANGE, type ChangeTree } from './encoder/ChangeTree.js';
+import { treeOf, refTreeOf, NEEDS_ENQUEUE, SLOW_CHANGE, type ChangeTree } from './encoder/ChangeTree.js';
 import { descriptorOf, dropNumber, hasNumber, markNumber, type FieldAccessor } from './encoder/EncodeDescriptor.js';
 import { ArraySchema } from './types/custom/ArraySchema.js';
 import { MapSchema } from './types/custom/MapSchema.js';
@@ -437,24 +437,28 @@ function throwTypeMismatch(ref: any, fieldName: string, typeofTarget: string, va
 // dirty mask instead of `this.constructor[$track](this[$changes], ...)`.
 //
 // Recording the change is one OR into the tree's dirty mask (a dirty field
-// with no explicit op is an ADD); `SLOW_CHANGE` names what sends it through
-// `tree.change()` instead.
+// with no explicit op is an ADD), after `tree.enqueue()` on the first change
+// of a tick; `SLOW_CHANGE` names what sends it through `tree.change()` instead.
 
 /**
  * Setter of a number field (index < 32): the value is stored in `$values`,
  * and `undefined` / `null` clears it back to `0` (a DELETE on the wire).
  * `hasLow` tells an unset field from one holding `0`.
  */
-function makeNumberSetter(fieldName: string, fieldIndex: number) {
-    const bit = 1 << fieldIndex;
+function makeNumberSetter(fieldIndex: number, bit: number) {
     return function (this: Schema, value: any) {
         const tree = treeOf(this);
         const values = tree.values!;
-        if (value === values[fieldIndex] && (value !== 0 || (tree.hasLow & bit) !== 0)) return;
-        if (typeof value !== "number") { clearNumber(this, tree, fieldName, fieldIndex, value); return; }
+        // (a field that holds no value reads 0 too: the presence bit tells them apart)
+        if (value === values[fieldIndex] && (tree.hasLow & bit) !== 0) return;
+        if (typeof value !== "number") { clearNumber(tree, fieldIndex, value); return; }
         values[fieldIndex] = value;
         tree.hasLow |= bit;
-        if ((tree.flags & SLOW_CHANGE) !== 0) { tree.change(fieldIndex, OPERATION.ADD); return; }
+        const slow = tree.flags & SLOW_CHANGE;
+        if (slow !== 0) {
+            if (slow !== NEEDS_ENQUEUE) { tree.change(fieldIndex); return; }
+            tree.enqueue(); // the first change of the tick: nothing else to decide
+        }
         tree.dirtyLow |= bit;
     };
 }
@@ -465,22 +469,22 @@ function makeNumberSetter(fieldName: string, fieldIndex: number) {
  * masks), and `t.quantized()` fields, which `snap` first rounds to the
  * wire-exact value (see {@link makeQuantizedSetter}).
  */
-function makeGeneralNumberSetter(fieldName: string, fieldIndex: number, snap: QuantizeDescriptor | undefined) {
+function makeGeneralNumberSetter(fieldIndex: number, snap: QuantizeDescriptor | undefined) {
     return function (this: Schema, value: any) {
         const tree = treeOf(this);
-        if (typeof value !== "number") { clearNumber(this, tree, fieldName, fieldIndex, value); return; }
+        if (typeof value !== "number") { clearNumber(tree, fieldIndex, value); return; }
         if (snap !== undefined) value = dequantize(snap, quantize(snap, value));
         const values = tree.values!;
         if (value === values[fieldIndex] && hasNumber(tree, fieldIndex)) return;
         values[fieldIndex] = value;
         markNumber(tree, fieldIndex);
-        tree.change(fieldIndex, OPERATION.ADD);
+        tree.change(fieldIndex);
     };
 }
 
 /** A number field assigned something that is not a number: `undefined` / `null` clear it, anything else throws. */
-function clearNumber(ref: any, tree: ChangeTree, fieldName: string, fieldIndex: number, value: any): void {
-    if (value !== undefined && value !== null) throwTypeMismatch(ref, fieldName, "number", value);
+function clearNumber(tree: ChangeTree, fieldIndex: number, value: any): void {
+    if (value !== undefined && value !== null) throwTypeMismatch(tree.ref, tree.encDescriptor.names[fieldIndex], "number", value);
     if (!hasNumber(tree, fieldIndex)) return;
     tree.delete(fieldIndex);
     dropNumber(tree, fieldIndex);
@@ -502,7 +506,9 @@ function makePrimitiveSetter(fieldName: string, fieldIndex: number, type: string
             // Inlined assertType primitive check.
             if (checked && typeof value !== typeofTarget) throwTypeMismatch(this, fieldName, typeofTarget, value);
             slots[fieldIndex] = value;
-            if ((tree.flags & SLOW_CHANGE) !== 0 || !low) { tree.change(fieldIndex, OPERATION.ADD); return; }
+            const slow = tree.flags & SLOW_CHANGE;
+            if (!low || (slow !== 0 && slow !== NEEDS_ENQUEUE)) { tree.change(fieldIndex); return; }
+            if (slow !== 0) tree.enqueue(); // the first change of the tick
             tree.dirtyLow |= bit;
             return;
         }
@@ -648,10 +654,10 @@ export function getPropertyDescriptor(
         setter = makeCollectionSetter(fieldName, fieldIndex, type, complexTypeKlass, keyType);
     } else if (typeof type === "string") {
         setter = !numberField ? makePrimitiveSetter(fieldName, fieldIndex, type)
-            : (fieldIndex < 32) ? makeNumberSetter(fieldName, fieldIndex)
-            : makeGeneralNumberSetter(fieldName, fieldIndex, undefined);
+            : (fieldIndex < 32) ? makeNumberSetter(fieldIndex, 1 << fieldIndex)
+            : makeGeneralNumberSetter(fieldIndex, undefined);
     } else if (isQuantizedType(type)) {
-        setter = numberField ? makeGeneralNumberSetter(fieldName, fieldIndex, type.quantized)
+        setter = numberField ? makeGeneralNumberSetter(fieldIndex, type.quantized)
             : makeQuantizedSetter(fieldName, fieldIndex, type.quantized);
     } else {
         setter = makeSchemaRefSetter(fieldName, fieldIndex, type as typeof Schema);

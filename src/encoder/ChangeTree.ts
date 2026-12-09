@@ -210,24 +210,120 @@ export interface IRef {
 
 export type Ref = Schema | ArraySchema | QueueSchema | MapSchema<any, any> | CollectionSchema | SetSchema | StreamSchema;
 
-// Linked list node for change trees
-export interface ChangeTreeNode {
-    changeTree: ChangeTree;
-    next?: ChangeTreeNode;
-    prev?: ChangeTreeNode;
-    position: number; // strictly increasing along the list — O(1) order test
-}
+/**
+ * A Root's queue of trees with changes to send, in the order they are
+ * encoded. A tree's place is its index in `items` (`ChangeTree.queueAt`, or
+ * `unreliableAt` in the unreliable queue), so "is the child behind its
+ * parent" is one comparison, and joining the queue is one store.
+ *
+ * A tree that leaves, or moves to the back, leaves `undefined` behind: the
+ * order of the others never changes. `dense()` closes those holes, which
+ * every walk of the queue starts with.
+ */
+export class ChangeQueue {
+    /**
+     * The queued trees: the first `length` entries — with `undefined` where
+     * one left, until the next `dense()`. The array itself keeps the size of
+     * the longest queue it held (emptied with `.length = 0` it would be
+     * allocated again, piece by piece, every tick).
+     */
+    items: ChangeTree[] = [];
+    length = 0;
+    /** How many of the first `length` entries are `undefined`. */
+    private holes = 0;
 
-// Linked list for change trees
-export interface ChangeTreeList {
-    next?: ChangeTreeNode;
-    tail?: ChangeTreeNode;
-    nextPosition: number; // monotonic per drain cycle (resets when list empties)
-}
+    /** @param unreliable which of a tree's two places this queue keeps. */
+    constructor(private readonly unreliable: boolean = false) {}
 
-// Linked list helper functions
-export function createChangeTreeList(): ChangeTreeList {
-    return { next: undefined, tail: undefined, nextPosition: 0 };
+    /** How many trees are queued. */
+    get size(): number { return this.length - this.holes; }
+
+    /**
+     * The first queued tree, if any.
+     * @deprecated For `@colyseus/core`, which asks `changes.next !== undefined`; use `size`.
+     */
+    get next(): ChangeTree | undefined {
+        const items = this.items;
+        let at = 0;
+        while (at < this.length && items[at] === undefined) at++;
+        return items[at];
+    }
+
+    /** `tree`'s index in `items`, -1 if it is not queued. */
+    placeOf(tree: ChangeTree): number { return this.unreliable ? tree.unreliableAt : tree.queueAt; }
+
+    private place(tree: ChangeTree, at: number): void {
+        if (this.unreliable) tree.unreliableAt = at;
+        else tree.queueAt = at;
+    }
+
+    /** Append `tree` (not queued). The reliable queue's own copy of this is `ChangeTree.enqueue`. */
+    push(tree: ChangeTree): void {
+        const at = this.length;
+        this.items[at] = tree;
+        this.length = at + 1;
+        this.place(tree, at);
+    }
+
+    /** Take `tree` out, if queued. */
+    remove(tree: ChangeTree): boolean {
+        const at = this.placeOf(tree);
+        if (at === -1) return false;
+        this.place(tree, -1);
+        this.vacate(at);
+        return true;
+    }
+
+    /** Move `tree` behind every other queued tree, if queued. */
+    moveToTail(tree: ChangeTree): void {
+        const at = this.placeOf(tree);
+        if (at === -1 || at === this.length - 1) return;
+        this.push(tree);
+        this.vacate(at);
+    }
+
+    private vacate(at: number): void {
+        this.items[at] = undefined!;
+        // a queue nobody drains (mutations with no encode between them) must not grow with every move
+        if (++this.holes > 64 && this.holes * 2 > this.length) this.dense();
+    }
+
+    /** `items` without holes among its first `length`, for a walk. Not to be called during one: the places change. */
+    dense(): ChangeTree[] {
+        const items = this.items;
+        if (this.holes === 0) return items;
+        const length = this.length;
+        let n = 0;
+        for (let i = 0; i < length; i++) {
+            const tree = items[i];
+            if (tree === undefined) continue;
+            if (i !== n) { items[n] = tree; this.place(tree, n); }
+            n++;
+        }
+        for (let i = n; i < length; i++) items[i] = undefined!;
+        this.length = n;
+        this.holes = 0;
+        return items;
+    }
+
+    /**
+     * The end of a tick: every queued tree is done with what it had to send
+     * (`endEncode` / `endEncodeUnreliable`, which also reset its place), and
+     * the queue is empty.
+     */
+    drain(): void {
+        const items = this.items;
+        const unreliable = this.unreliable;
+        for (let i = 0; i < this.length; i++) {
+            const tree = items[i];
+            if (tree === undefined) continue;
+            items[i] = undefined!; // (the array outlives the tick: it must not hold on to the tree)
+            if (unreliable) tree.endEncodeUnreliable();
+            else tree.endEncode();
+        }
+        this.length = 0;
+        this.holes = 0;
+    }
 }
 
 /**
@@ -279,7 +375,7 @@ export const IS_PAUSED = 512;
 export const HAS_OPS = 1024;
 // Attached to a Root and not in its change queue: the next recorded change
 // must enqueue the tree. Set when the tree gets its root or leaves the queue,
-// cleared by `Root.enqueueChangeTree` and when the root is dropped.
+// cleared by `ChangeTree.enqueue` and when the root is dropped.
 export const NEEDS_ENQUEUE = 2048;
 // The class has `@unreliable` / `@fullStateOnly` fields: `change()` routes each field.
 const IS_ROUTED = 4096;
@@ -290,7 +386,8 @@ const IS_SCHEMA = 16384;
 /**
  * With none of these set, recording an ADD on field `index` of a Schema is
  * `tree.dirtyLow |= 1 << index` (`dirtyHigh` from 32 up), which is what the
- * primitive field setters inline; any of them sends the setter to
+ * primitive field setters inline. With `NEEDS_ENQUEUE` alone they call
+ * {@link ChangeTree.enqueue} first; any other sends them to
  * {@link ChangeTree.change}. Kept true by: `IS_ROUTED` from construction,
  * `HAS_OPS` while a DELETE this ADD must turn into DELETE_AND_ADD may be
  * pending, `NEEDS_ENQUEUE` until the tree is queued.
@@ -340,7 +437,8 @@ const _restageKeyedCb = (rec: KeyedRecorder, index: number): void => {
 class ChangeTreeAux {
     extraParents: ParentChain | undefined = undefined;
     unreliableRecorder: ChangeRecorder | undefined = undefined;
-    unreliableChangesNode: ChangeTreeNode | undefined = undefined;
+    /** Place in `Root.unreliableChanges`, -1 if not queued there. */
+    unreliableAt: number = -1;
     subscribedViews: number[] | undefined = undefined;
     /** Per `@view(N)` field index, the views a nested `add()` without tag N opened it for (see `StateView.addParentOf`). */
     openViews: (number[] | undefined)[] | undefined = undefined;
@@ -476,11 +574,12 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
     get paused(): boolean { return (this.flags & IS_PAUSED) !== 0; }
     set paused(v: boolean) { this.flags = v ? (this.flags | IS_PAUSED) : (this.flags & ~IS_PAUSED); }
 
-    changesNode?: ChangeTreeNode;            // Root.changes linked-list node
+    /** Place in `Root.changes` (see {@link ChangeQueue}), -1 if not queued. */
+    queueAt: number = -1;
 
-    /** Root.unreliableChanges linked-list node. Lives on `aux`. */
-    get unreliableChangesNode(): ChangeTreeNode | undefined { const aux = this.aux; return (aux !== undefined) ? aux.unreliableChangesNode : undefined; }
-    set unreliableChangesNode(v: ChangeTreeNode | undefined) { const aux = this.aux; if (aux !== undefined) aux.unreliableChangesNode = v; else if (v !== undefined) this.ensureAux().unreliableChangesNode = v; }
+    /** Place in `Root.unreliableChanges`, -1 if not queued there. Lives on `aux`. */
+    get unreliableAt(): number { const aux = this.aux; return (aux !== undefined) ? aux.unreliableAt : -1; }
+    set unreliableAt(v: number) { const aux = this.aux; if (aux !== undefined) aux.unreliableAt = v; else if (v !== -1) this.ensureAux().unreliableAt = v; }
 
     // Per-StateView visibility bitmaps. Bit `(viewId & 31)` in slot
     // `(viewId >> 5)` is set iff the view can see this tree. Lazy: undefined
@@ -676,6 +775,20 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
         return this.ops ??= new Uint8Array(this.encDescriptor.numFields + 1);
     }
 
+    /**
+     * Join the root's change queue. For a tree that is attached and not
+     * queued (`NEEDS_ENQUEUE`): the field setters call this on the first
+     * change of a tick, and inline it to these few stores.
+     */
+    enqueue(): void {
+        const queue = this.root!.changes;
+        const at = queue.length;
+        queue.items[at] = this;
+        queue.length = at + 1;
+        this.queueAt = at;
+        this.flags &= ~NEEDS_ENQUEUE;
+    }
+
     private _markDirty(index: number): void {
         if (index < 32) this.dirtyLow |= (1 << index);
         else this.dirtyHigh |= (1 << (index - 32));
@@ -823,20 +936,20 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
         this.parentTree = undefined;
         this._parentIndex = undefined;
 
-        // queue node (already nulled by Root.remove's queue removal; defensive)
-        this.changesNode = undefined;
+        // place in the queue (already reset by Root.remove's queue removal; defensive)
+        this.queueAt = -1;
 
         // per-view visibility lives on the tree (NOT keyed by refId), so a
         // recycled tree must not inherit its previous life's view membership.
         this.dropViewState();
 
-        // the rare state: parent chain, unreliable recorder + queue node.
+        // the rare state: parent chain, unreliable recorder + its place in the unreliable queue.
         // The side object and its recorder stay allocated (re-alloc is the cost we avoid).
         const aux = this.aux;
         if (aux !== undefined) {
             aux.extraParents = undefined;
             aux.unreliableRecorder?.reset();
-            aux.unreliableChangesNode = undefined;
+            aux.unreliableAt = -1;
         }
     }
 
@@ -906,21 +1019,6 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
      * `hasAnyUnreliable`, so schemas without the modifier never read `flags`.
      */
     change(index: number, operation: OPERATION = OPERATION.ADD) {
-        // The first set of a tick — every tick, for a Schema that changes
-        // each one — has nothing to decide (see SLOW_CHANGE): mark the field
-        // and join the root's queue. Kept apart from the general case below
-        // so that inlining this at a setter's call site stays cheap: V8
-        // otherwise spends its budget here and leaves the caller's next
-        // setters as calls, which box every fraction they are passed.
-        if ((this.flags & SLOW_CHANGE) === NEEDS_ENQUEUE && operation === OPERATION.ADD) {
-            this._markDirty(index);
-            this.root!.enqueueChangeTree(this);
-            return;
-        }
-        this._change(index, operation);
-    }
-
-    private _change(index: number, operation: OPERATION): void {
         if ((this.flags & IS_PAUSED) !== 0 || this.isFieldFullStateOnly(index)) return;
         if (this.isFieldUnreliable(index) && !this.isNew) {
             this.ensureUnreliableRecorder().record(index, operation);
@@ -1004,7 +1102,7 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
     endEncode() {
         if (!this._isSchema) (this.ref as any)[$onEncodeEnd]?.(true);
         this.reset();
-        this.changesNode = undefined;
+        this.queueAt = -1;
         // out of the queue: the next change enqueues again
         this.flags = (this.flags & ~IS_NEW) | NEEDS_ENQUEUE;
     }
@@ -1012,7 +1110,7 @@ export class ChangeTree<T extends Ref = any> implements ChangeRecorder {
     // Clear the unreliable dirty bucket after an unreliable encode pass.
     endEncodeUnreliable() {
         this.aux?.unreliableRecorder?.reset();
-        this.unreliableChangesNode = undefined;
+        this.unreliableAt = -1;
     }
 
     discard() {

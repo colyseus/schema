@@ -26,16 +26,9 @@ export function dumpChanges(schema: Schema) {
         refs: []
     };
 
-    // for (const refId in $root.changes) {
-    let current = $root.changes.next;
-    while (current) {
-        const changeTree = current.changeTree;
-        // skip if ChangeTree is undefined
-        if (changeTree === undefined)  {
-            current = current.next;
-            continue;
-        }
-
+    const queued = $root.changes.dense();
+    for (let i = 0; i < $root.changes.length; i++) {
+        const changeTree = queued[i];
         dump.refs.push(`refId#${changeTree.refId}`);
         changeTree.forEach((index, op) => {
             if (index < 0 || !op) return;
@@ -43,7 +36,6 @@ export function dumpChanges(schema: Schema) {
             if (!dump.ops[opName as keyof ChangeDump['ops']]) { dump.ops[opName as keyof ChangeDump['ops']] = 0; }
             dump.ops[opName as keyof ChangeDump['ops']]++;
         });
-        current = current.next;
     }
 
     return dump;

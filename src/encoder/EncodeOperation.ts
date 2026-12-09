@@ -887,7 +887,7 @@ function recorderIsPureAdd(f: Frame, tree: ChangeTree): boolean {
  * else falls back to the tree's own chunk.
  */
 function patchRule(f: Frame, child: ChangeTree): boolean {
-    return child.changesNode !== undefined
+    return child.queueAt !== -1
         && child.isNew
         && child.has()
         && child._fullSyncGen !== f.genA
