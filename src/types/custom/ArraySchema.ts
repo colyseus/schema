@@ -1204,7 +1204,7 @@ export class ArraySchema<V = any> implements Array<V>, Collection<number, V>, IR
         const self = this[$proxyTarget] ?? this; // called via Proxy — one trap here beats one per field read
         return (isEncodeAll)
             ? self.items[index]
-            : self.tmpItems[index] || self.items[index];
+            : self.tmpItems[index] ?? self.items[index];
     }
 
     [$deleteByIndex](index: number): void {

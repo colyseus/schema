@@ -3680,6 +3680,13 @@ describe("ArraySchema Tests", () => {
                 }, ["b", "c", "a"], ["z", "b", "c", "a"]);
             });
 
+            it("index write of a falsy value then untracked shift() of that slot", () => {
+                assertUntracked((arr, wrap) => {
+                    arr[0] = wrap("");
+                    arr.untracked(() => arr.shift());
+                }, ["b", "c", "a"], ["", "b", "c", "a"]);
+            });
+
             it("push() then untracked pop()", () => {
                 assertUntracked((arr, wrap) => {
                     arr.push(wrap("e"));
@@ -3717,6 +3724,13 @@ describe("ArraySchema Tests", () => {
                     arr.pop();
                     arr.shift();
                 }, ["b", "c"]);
+            });
+
+            it("index write of a falsy value then tracked shift()", () => {
+                assertSameTick(["d", "b", "c", "a"], (arr, wrap) => {
+                    arr[1] = wrap("");
+                    arr.shift();
+                }, ["", "c", "a"]);
             });
         });
 
