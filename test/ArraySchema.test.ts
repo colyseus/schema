@@ -3362,6 +3362,26 @@ describe("ArraySchema Tests", () => {
             assertDeepStrictEqualEncodeAll(state);
         }
 
+        // An untracked mutation stays on the server: clients get the tick's
+        // tracked ops as if it never ran.
+        function assertUntracked(
+            mutate: (arr: ArraySchema<any>, wrap: (name: string) => any) => void,
+            expectedServer: string[],
+            expectedClient: string[],
+        ) {
+            const { state, decodedState } = synced(["d", "b", "c", "a"]);
+            mutate(state.items, item);
+            mutate(state.strings, (name) => name);
+
+            assert.deepStrictEqual(state.items.map(nameOf), expectedServer, "server items");
+            assert.deepStrictEqual([...state.strings], expectedServer, "server strings");
+
+            decodedState.decode(state.encode());
+            assert.deepStrictEqual(decodedState.items.map(nameOf), expectedClient, "decoded items");
+            assert.deepStrictEqual([...decodedState.strings], expectedClient, "decoded strings");
+            assertRefIdCounts(state, decodedState);
+        }
+
         describe("#reverse() following another same-tick operation", () => {
             it("ADDs then reverse() on a fresh array", () => {
                 assertSameTick([], (arr, wrap) => {
@@ -3575,26 +3595,6 @@ describe("ArraySchema Tests", () => {
             });
 
             describe("while tracking is paused", () => {
-                // An untracked reorder stays on the server: clients get the
-                // tick's tracked ops as if it never ran.
-                function assertUntracked(
-                    mutate: (arr: ArraySchema<any>, wrap: (name: string) => any) => void,
-                    expectedServer: string[],
-                    expectedClient: string[],
-                ) {
-                    const { state, decodedState } = synced(["d", "b", "c", "a"]);
-                    mutate(state.items, item);
-                    mutate(state.strings, (name) => name);
-
-                    assert.deepStrictEqual(state.items.map(nameOf), expectedServer, "server items");
-                    assert.deepStrictEqual([...state.strings], expectedServer, "server strings");
-
-                    decodedState.decode(state.encode());
-                    assert.deepStrictEqual(decodedState.items.map(nameOf), expectedClient, "decoded items");
-                    assert.deepStrictEqual([...decodedState.strings], expectedClient, "decoded strings");
-                    assertRefIdCounts(state, decodedState);
-                }
-
                 it("push() then untracked sort()", () => {
                     assertUntracked((arr, wrap) => {
                         arr.push(wrap("e"));
@@ -3637,14 +3637,100 @@ describe("ArraySchema Tests", () => {
                     }, ["e", "a", "c", "b", "d"], ["d", "b", "c", "a", "e"]);
                 });
 
-                it("an untracked removal after sort() keeps the sort's recorded ops", () => {
-                    // not encoded: an untracked delete over a pending op can't
-                    // ship cleanly yet, with or without sort()
-                    const { state } = synced(["d", "b", "c", "a"]);
-                    state.items.sort(byName);
-                    state.items.untracked(() => state.items.shift());
-                    assert.strictEqual(state.items[$changes].operationAt(3), OPERATION.REPLACE);
+                it("sort() then untracked shift()", () => {
+                    assertUntracked((arr) => {
+                        arr.sort(byName);
+                        arr.untracked(() => arr.shift());
+                    }, ["b", "c", "d"], ["a", "b", "c", "d"]);
                 });
+
+                it("sort() then untracked pop()", () => {
+                    assertUntracked((arr) => {
+                        arr.sort(byName);
+                        arr.untracked(() => arr.pop());
+                    }, ["a", "b", "c"], ["a", "b", "c", "d"]);
+                });
+            });
+        });
+
+        describe("#pop() / #shift() while tracking is paused (#251)", () => {
+            it("untracked pop()", () => {
+                assertUntracked((arr) => {
+                    arr.untracked(() => arr.pop());
+                }, ["d", "b", "c"], ["d", "b", "c", "a"]);
+            });
+
+            it("untracked shift()", () => {
+                assertUntracked((arr) => {
+                    arr.untracked(() => arr.shift());
+                }, ["b", "c", "a"], ["d", "b", "c", "a"]);
+            });
+
+            it("index write then untracked pop() of that slot", () => {
+                assertUntracked((arr, wrap) => {
+                    arr[3] = wrap("z");
+                    arr.untracked(() => arr.pop());
+                }, ["d", "b", "c"], ["d", "b", "c", "z"]);
+            });
+
+            it("index write then untracked shift() of that slot", () => {
+                assertUntracked((arr, wrap) => {
+                    arr[0] = wrap("z");
+                    arr.untracked(() => arr.shift());
+                }, ["b", "c", "a"], ["z", "b", "c", "a"]);
+            });
+
+            it("index write of a falsy value then untracked shift() of that slot", () => {
+                assertUntracked((arr, wrap) => {
+                    arr[0] = wrap("");
+                    arr.untracked(() => arr.shift());
+                }, ["b", "c", "a"], ["", "b", "c", "a"]);
+            });
+
+            it("push() then untracked pop()", () => {
+                assertUntracked((arr, wrap) => {
+                    arr.push(wrap("e"));
+                    arr.untracked(() => arr.pop());
+                }, ["d", "b", "c", "a"], ["d", "b", "c", "a", "e"]);
+            });
+
+            it("unshift() then untracked shift()", () => {
+                assertUntracked((arr, wrap) => {
+                    arr.unshift(wrap("e"));
+                    arr.untracked(() => arr.shift());
+                }, ["d", "b", "c", "a"], ["e", "d", "b", "c", "a"]);
+            });
+
+            it("index write then untracked splice() of that slot", () => {
+                assertUntracked((arr, wrap) => {
+                    arr[1] = wrap("z");
+                    arr.untracked(() => arr.splice(1, 1));
+                }, ["d", "c", "a"], ["d", "z", "c", "a"]);
+            });
+
+            it("index write then pauseTracking() pop()", () => {
+                assertUntracked((arr, wrap) => {
+                    arr[3] = wrap("z");
+                    arr.pauseTracking();
+                    arr.pop();
+                    arr.resumeTracking();
+                }, ["d", "b", "c"], ["d", "b", "c", "z"]);
+            });
+
+            it("index write then tracked pop() / shift() of that slot", () => {
+                assertSameTick(["d", "b", "c", "a"], (arr, wrap) => {
+                    arr[3] = wrap("z");
+                    arr[0] = wrap("y");
+                    arr.pop();
+                    arr.shift();
+                }, ["b", "c"]);
+            });
+
+            it("index write of a falsy value then tracked shift()", () => {
+                assertSameTick(["d", "b", "c", "a"], (arr, wrap) => {
+                    arr[1] = wrap("");
+                    arr.shift();
+                }, ["", "c", "a"]);
             });
         });
 

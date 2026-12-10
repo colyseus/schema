@@ -6182,6 +6182,45 @@ describe("StateView", () => {
     });
 
 
+    describe("untracked pop() / shift() over a recorded op (#251)", () => {
+        // the untracked removal stays on the server: the view client must
+        // end up as if it never ran (index writes on a @view() array leave
+        // the replaced element behind either way)
+        class Item extends Schema {
+            @type("string") name: string;
+        }
+        class State extends Schema {
+            @view() @type([Item]) items = new ArraySchema<Item>();
+        }
+        const make = (name: string) => new Item().assign({ name });
+
+        function run(at: number, remove?: (arr: ArraySchema<Item>) => void) {
+            const state = new State();
+            const encoder = getEncoder(state);
+            state.items.push(...["d", "b", "c", "a"].map(make));
+
+            const client = createClientWithView(state);
+            state.items.forEach((item) => client.view.add(item));
+            encodeMultiple(encoder, state, [client]);
+
+            const z = make("z");
+            state.items[at] = z;
+            client.view.add(z);
+            if (remove) { state.items.untracked(() => remove(state.items)); }
+            encodeMultiple(encoder, state, [client]);
+
+            return client.state.items.map((item) => item.name).sort();
+        }
+
+        it("index write + view.add() then untracked pop()", () => {
+            assert.deepStrictEqual(run(3, (arr) => arr.pop()), run(3));
+        });
+
+        it("index write + view.add() then untracked shift()", () => {
+            assert.deepStrictEqual(run(0, (arr) => arr.shift()), run(0));
+        });
+    });
+
     describe("#204: a @view tag must not filter other uses of the same type", () => {
 
         it("nested Schema reused outside the tagged path stays public", () => {
