@@ -5,20 +5,22 @@ import type { Iterator } from "../encoding/decode.js";
 import { KIND_ARRAY, KIND_MAP, OPERATION, PROTOCOL_VERSION } from "../encoding/spec.js";
 import { Reflection, populateReflection } from "../Reflection.js";
 import { Metadata } from "../Metadata.js";
+import { DEFAULT_VIEW_TAG } from "../annotations.js";
 import { Root, type Streamable } from "./Root.js";
 import type { StateView } from "./StateView.js";
 import { IS_FILTERED, IS_NEW, type ChangeQueue, type ChangeTree, refTreeOf } from "./ChangeTree.js";
 import type { SchemaChangeRecorder } from "./ChangeRecorder.js";
 import { type KeyedRecorder, keyedValueAt } from "./KeyedRecorder.js";
+import type { EncodeDescriptor } from "./EncodeDescriptor.js";
 import { forEachLiveWithCtx } from "./changeTree/liveIteration.js";
 import { adopt, ensureTracked, forEachChildWithCtx, setAdopting } from "./changeTree/treeAttachment.js";
 import type { Decoder } from "../decoder/Decoder.js";
 import { drainFilterRefresh, fieldPassesViews, grantableViews, orGrantableViews } from "./changeTree/inheritedFlags.js";
-import { recordBroadcastSent, sentByBroadcast, streamHasBroadcastBacklog, streamHasViewBacklog } from "./streaming.js";
+import { streamHasViewBacklog } from "./streaming.js";
 import {
-    MODE_DRAIN, MODE_PATCH, MODE_SNAPSHOT, MODE_STREAM,
-    closeChunk, emitKeyedOp, emitLiveChunk, emitViewEntry, encodeKeyedOps, encodeKeyedOpsAt, encodeSchemaBits, encodeSchemaOps, encodeTreeOps,
-    enterFrame, openChunk, passFrame, releaseFrames, writeChunkHeader, type Frame,
+    MODE_DRAIN, MODE_PATCH, MODE_SNAPSHOT,
+    closeChunk, emitLiveChunk, emitViewEntry, encodeKeyedOps, encodeKeyedOpsAt, encodeSchemaBits, encodeSchemaOps, encodeTreeOps,
+    enterFrame, passFrame, releaseFrames, writeChunkHeader, type Frame,
     runEligible, runContinues, openRun, addRunMember, endRun,
 } from "./EncodeOperation.js";
 
@@ -150,8 +152,6 @@ export class Encoder<T extends Schema = any> {
     // per-tick filtered pass (encodeView): trees with filtered dirty state + chunk cache
     private _tickPrepared = false;
     private _filteredDirty: ChangeTree[] = [];
-    /** Scratch for `encode()` in broadcast-stream mode: the dirty filtered trees `encodeQueue` skipped (its return value is the live length). */
-    private _skippedFiltered: ChangeTree[] = [];
     private _cacheable: boolean[] = [];
     /**
      * Cross-view chunk cache: per tree (index into `_filteredDirty`) a chain
@@ -337,16 +337,11 @@ export class Encoder<T extends Schema = any> {
 
     // ── patch ───────────────────────────────────────────────────────────
 
-    /** Shared (unfiltered) per-tick patch. */
+    /** Shared (unfiltered) per-tick patch. Carries no stream content: that goes out per view, in `encodeView`. */
     encode(it: Iterator = { offset: 0 }, buffer: Uint8Array = this.sharedBuffer): Uint8Array {
         const initialOffset = it.offset;
         const f = this._beginPass(buffer, it, undefined, false, MODE_PATCH);
-        // Broadcast-mode stream emission runs after the main loop (state /
-        // parent refs are already on the wire). Skipped when any StateView
-        // is registered (the priority pass in `encodeView` owns emission).
-        const broadcast = this.root.activeViews.size === 0 && this.root.streamTrees.size > 0;
-        const skipped = encodeQueue(f, this.root.changes, broadcast ? this._skippedFiltered : undefined);
-        if (broadcast) this._emitStreamBroadcast(f, skipped);
+        encodeQueue(f, this.root.changes);
 
         if (it.offset > buffer.byteLength) {
             buffer = this._resizeBuffer(buffer, it.offset);
@@ -444,16 +439,17 @@ export class Encoder<T extends Schema = any> {
         const opsLen = this._viewOpsLen[view.id] | 0;
         let opPos = 0;
 
-        const slots = _slots;
-        slots.open = 0;
+        const runs = _runs;
+        if (runs.open !== 0) runs.clear(); // (a pass that threw: see `encodeQueue`)
         for (let s = 0; s < seqLen; s++) {
             const i = seq[s];
             const tree = trees[i];
 
-            // same-shape run: cheap checks here (an open slot, or the shape
-            // again within the next few trees), the rest out of line so this
-            // function stays small enough to optimize well
-            if (tree.dirtyLow !== 0 && (slots.open !== 0 || peekShapeSeq(trees, seq, s + 1, seqLen, tree.encDescriptor, tree.dirtyLow))) {
+            // same-shape run (a lone tree with no bucket open skips even the
+            // eligibility check); opening a bucket is out of line
+            // (`viewRunOpen`) so this function stays small enough to
+            // optimize well
+            if (tree.dirtyLow !== 0 && (runs.open !== 0 || s + 1 < seqLen)) {
                 const taken = viewRun(f, trees, seq, s, seqLen);
                 if (taken >= 0) {
                     s += taken;
@@ -503,7 +499,7 @@ export class Encoder<T extends Schema = any> {
                 this._cacheChunk(i, key, buffer, (lenPos === -1) ? it.offset : lenPos, it.offset);
             }
         }
-        if (slots.open !== 0) flushSlots(f);
+        if (runs.open !== 0) flushRuns(f);
     }
 
     /** The tick's shared slice, one Uint8Array view reused by every client (read-only for the transport). */
@@ -720,70 +716,6 @@ export class Encoder<T extends Schema = any> {
     // ── streams ─────────────────────────────────────────────────────────
 
     /**
-     * Broadcast-mode counterpart to `_emitStreamPriority`. Runs when NO
-     * StateViews are registered — streams fall back to broadcast mode
-     * where up to `maxPerTick` pending ADDs per stream emit to ALL clients
-     * each shared tick. DELETEs always flush (no cap).
-     *
-     * Emits into the shared patch: stream & element trees are
-     * `isFiltered=true` so the main loop skipped them. Each added element
-     * rides inline as a live body; already-sent elements emit their dirty
-     * fields as their own chunk. `@unreliable` fields stay out (MODE_STREAM).
-     */
-    private _emitStreamBroadcast(f: Frame, dirtyFiltered: number): void {
-        f.emitFiltered = true;
-        f.mode = MODE_STREAM;
-        const streams = this.root.streamTrees;
-        for (const stream of streams) {
-            const s: any = stream;
-            const tree: ChangeTree = refTreeOf(s);
-            if (tree.refId === undefined) continue; // never attached to the state
-            const st = s._stream!;
-            const deletes: Set<number> = st.broadcastDeletes;
-            const pending: Set<number> = st.broadcastPending;
-
-            if (deletes.size > 0 || pending.size > 0) {
-                enterFrame(f, tree);
-                openChunk(f);
-
-                for (const pos of deletes) emitKeyedOp(f, pos, OPERATION.DELETE);
-                deletes.clear();
-
-                const max: number = st.maxPerTick;
-                let count = 0;
-                const toDelete: number[] = [];
-                for (const pos of pending) {
-                    if (count >= max) break;
-                    const element = s[$getByIndex](pos);
-                    if (element === undefined) {
-                        toDelete.push(pos);
-                        continue;
-                    }
-                    emitKeyedOp(f, pos, OPERATION.ADD); // element body inline (MODE_STREAM)
-                    recordBroadcastSent(s, element, pos);
-                    toDelete.push(pos);
-                    count++;
-                }
-                for (const pos of toDelete) pending.delete(pos);
-                closeChunk(f);
-            }
-        }
-
-        // Mutation updates for already-sent elements (filtered, so the main loop skipped them).
-        const trees = this._skippedFiltered;
-        for (let i = 0; i < dirtyFiltered; i++) {
-            const elTree = trees[i];
-            trees[i] = undefined!; // a scratch slot must not keep a removed element alive
-            if (elTree._fullSyncGen === f.genB || elTree.refId === undefined || !sentByBroadcast(elTree.ref, streams)) continue;
-            enterFrame(f, elTree);
-            encodeSchemaOps(f);
-            closeChunk(f);
-        }
-        f.emitFiltered = false;
-        f.mode = MODE_PATCH;
-    }
-
-    /**
      * Walk every registered stream, pick up to `maxPerTick` positions from
      * this view's pending backlog (priority-sorted when the view supplies a
      * priority callback), and hand each element to `view.add()`.
@@ -879,20 +811,25 @@ export class Encoder<T extends Schema = any> {
                     pending.delete(pos);
                     continue;
                 }
-                // `_addImmediate` force-ships the element through view.changes
-                // without routing it back into pending.
-                view._addImmediate(element);
-                // Force-seed element fields even when view.add skipped the
-                // live walk (isNew && !isChildAdded). `@unreliable` fields are
-                // excluded — they ship on the unreliable channel.
                 const elTree = refTreeOf(element);
                 if (elTree !== undefined) {
-                    const elRefId = elTree.refId;
-                    const elChanges = view.entriesOf(elRefId);
-                    const elMetadata = elTree.encDescriptor.metadata;
+                    // Reveals the element and binds it at `pos`, through view.changes.
+                    const held = view._deliverStreamEntry(refTreeOf(s), pos, element, elTree);
+                    // Force-seed element fields even when the reveal skipped the
+                    // live walk (a new element: this tick's work lists may have
+                    // been built before the view could see it). `view.changes`
+                    // is drained without a per-field check, so the `@view(tag)`
+                    // fields the view holds no tag for stay out here.
+                    // `@unreliable` fields ship on the unreliable channel.
+                    const elChanges = view.entriesOf(elTree.refId);
+                    const elDesc = elTree.encDescriptor;
+                    const elMetadata = elDesc.metadata;
+                    const elTags = elDesc.tags;
                     elTree.forEachLive((index: number) => {
+                        const fieldTag = elTags[index];
+                        if (fieldTag !== undefined && fieldTag !== DEFAULT_VIEW_TAG && (fieldTag & held) === 0) return;
                         if (Metadata.hasUnreliableAtIndex(elMetadata, index)) return;
-                        elChanges!.set(index, OPERATION.ADD);
+                        elChanges.set(index, OPERATION.ADD);
                     });
                 }
                 pending.delete(pos);
@@ -926,11 +863,9 @@ export class Encoder<T extends Schema = any> {
 
     private _hasStreamBacklog(): boolean {
         const root = this.root;
-        const broadcast = root.activeViews.size === 0;
+        if (root.activeViews.size === 0) return false; // a backlog is always some view's
         for (const stream of root.streamTrees) {
-            if (broadcast
-                ? streamHasBroadcastBacklog(stream)
-                : streamHasViewBacklog(stream, root)) return true;
+            if (streamHasViewBacklog(stream, root)) return true;
         }
         return false;
     }
@@ -955,205 +890,272 @@ export class Encoder<T extends Schema = any> {
 }
 
 /**
- * Tuning, not wire format: how far past a tree the pass looks for another of
- * its shape before opening a slot for it, and how many shapes can be open at
- * once. A shape that recurs further apart, or past the last slot, keeps one
- * chunk per tree.
+ * Tuning, not wire format.
+ *
+ * `RUN_DIRECT`: adjacent trees of one shape, this many or more, go straight
+ * into the buffer as a run of their own; fewer wait in the shape's bucket
+ * for the others of the pass. (Over a block this long a run's header is a
+ * fraction of a byte per member, and writing it in place skips the bucket.)
+ *
+ * `RUN_PEEK`: with no more trees than this left in the pass, a tree looks
+ * through them before it opens a bucket, and stays where it is when none can
+ * join it. It keeps a small tick in change order, and the look-ahead short:
+ * further from the end of a pass a tree opens its bucket unseen, and one that
+ * stays alone in it leaves as a plain chunk when the pass ends.
+ *
+ * `RUN_MASKS`: how many dirty field sets of one class a pass gives a bucket.
+ * A tree walks its class's buckets to find its own, so this bounds the walk:
+ * a class whose fields are dirtied in hundreds of combinations per tick
+ * would pay more for the walk than its runs save. A set past the last
+ * bucket keeps one chunk per tree (or one run per block of adjacent trees).
  */
+const RUN_DIRECT = 16;
 const RUN_PEEK = 8;
-const RUN_SLOTS = 8;
+const RUN_MASKS = 16;
 
 /**
  * Same-shape trees that are not adjacent in a pass — an entity and its nested
- * child (`entity.position`) alternate in the dirty queue — collect here while
- * the pass walks on, and leave as one run per shape when the pass ends. A
- * deferred tree only ever moves later, so it stays behind the op that
- * introduces it. One table serves the shared pass and every view pass: they
- * never overlap, and each starts by resetting `open`.
+ * child (`entity.position`) alternate in the dirty queue, and so do entities
+ * of different classes in one list — collect here while the pass walks on,
+ * and leave as one run per shape when the pass ends. A deferred tree only ever
+ * moves later, so it stays behind the op that introduces it.
+ *
+ * A shape is a class and a dirty field set, and has one bucket. A class's
+ * buckets are a chain that starts at its descriptor (`runHead`), so a tree
+ * finds its bucket in two loads when its class dirties one field set, which
+ * is the common tick. One table serves every pass of every Encoder of the
+ * process — passes are synchronous and never nest (they share their frames
+ * the same way: `passFrame`) — and each pass ends by clearing it.
  */
-class RunSlots {
-    desc: unknown[] = [];
+class RunBuckets {
+    /** Buckets opened in this pass. */
+    open = 0;
+    /** Per bucket: its dirty field set, the class's next bucket and how many follow it, members (the class is the first member's), member count. */
     low: number[] = [];
+    next: number[] = [];
+    depth: number[] = [];
     items: ChangeTree[][] = [];
     count: number[] = [];
-    open = 0;
 
-    constructor() {
-        for (let s = 0; s < RUN_SLOTS; s++) {
-            this.desc.push(undefined);
-            this.low.push(0);
-            this.items.push([]);
-            this.count.push(0);
-        }
+    /** The bucket of a shape, or -1. */
+    find(desc: EncodeDescriptor, low: number): number {
+        let b = desc.runHead;
+        while (b !== -1 && this.low[b] !== low) b = this.next[b];
+        return b;
     }
 
-    /** The open slot `tree` can join, or -1. */
-    find(tree: ChangeTree): number {
-        const desc = tree.encDescriptor;
-        const low = tree.dirtyLow;
-        for (let s = 0; s < this.open; s++) {
-            if (this.desc[s] === desc && this.low[s] === low) {
-                return runContinues(this.items[s][0], tree) ? s : -1;
-            }
-        }
-        return -1;
+    /** Open a bucket for a shape that has none (the caller puts its first member in); -1 when its class has `RUN_MASKS` of them. */
+    take(desc: EncodeDescriptor, low: number): number {
+        const head = desc.runHead;
+        const depth = (head === -1) ? 1 : this.depth[head] + 1;
+        if (depth > RUN_MASKS) return -1;
+        const b = this.open;
+        if (b === this.items.length) this.items.push([]);
+        this.low[b] = low;
+        this.next[b] = head;
+        this.depth[b] = depth;
+        desc.runHead = b;
+        this.open = b + 1;
+        return b;
     }
 
-    /** Open a slot with `first` (eligible) in it; false when all are taken. */
-    take(first: ChangeTree): boolean {
-        const s = this.open;
-        if (s === RUN_SLOTS) return false;
-        this.desc[s] = first.encDescriptor;
-        this.low[s] = first.dirtyLow;
-        this.items[s][0] = first;
-        this.count[s] = 1;
-        this.open = s + 1;
-        return true;
+    /** End of a pass (or the start of one, after a pass that threw): no bucket, no chain, no tree left behind. */
+    clear(): void {
+        for (let b = 0; b < this.open; b++) {
+            const items = this.items[b];
+            const count = this.count[b];
+            items[0].encDescriptor.runHead = -1;
+            // a disposed state must not stay reachable (the arrays keep their
+            // size: one table per process, and a bucket's count changes with
+            // every tick — shrinking them only makes the next tick grow them)
+            for (let k = 0; k < count; k++) items[k] = undefined!;
+        }
+        this.open = 0;
     }
 }
 
-const _slots = /*#__PURE__*/ new RunSlots();
+const _runs = /*#__PURE__*/ new RunBuckets();
 
-/** Is there a tree of this shape among the `RUN_PEEK` of the queue from `from` on? */
-function peekShape(queued: ChangeTree[], from: number, length: number, desc: unknown, low: number): boolean {
-    const end = (from + RUN_PEEK < length) ? from + RUN_PEEK : length;
-    for (let k = from; k < end; k++) {
-        const tree = queued[k];
-        if (tree.encDescriptor === desc && tree.dirtyLow === low) return true;
+/** Can a tree of `queued` from `from` on share a run with `first`? (The caller keeps the stretch short: `RUN_PEEK`.) */
+function peekShape(queued: ChangeTree[], from: number, length: number, first: ChangeTree, genB: number): boolean {
+    for (let k = from; k < length; k++) {
+        const next = queued[k];
+        if (next._fullSyncGen !== genB && (next.flags & IS_FILTERED) === 0 && runContinues(first, next)) return true;
     }
     return false;
 }
 
 /** `peekShape` over a view's work list. */
-function peekShapeSeq(trees: ChangeTree[], seq: number[], from: number, seqLen: number, desc: unknown, low: number): boolean {
-    const end = (from + RUN_PEEK < seqLen) ? from + RUN_PEEK : seqLen;
-    for (let q = from; q < end; q++) {
-        const tree = trees[seq[q]];
-        if (tree.encDescriptor === desc && tree.dirtyLow === low) return true;
+function peekShapeSeq(trees: ChangeTree[], seq: number[], from: number, seqLen: number, first: ChangeTree): boolean {
+    for (let q = from; q < seqLen; q++) {
+        const next = trees[seq[q]];
+        if (next.isFiltered && runContinues(first, next)) return true;
     }
     return false;
 }
 
-/** End of a pass: every open slot leaves as a run, or as a plain chunk when nothing joined its first tree. */
-function flushSlots(f: Frame): void {
-    const slots = _slots;
-    for (let s = 0; s < slots.open; s++) {
-        const items = slots.items[s];
-        const count = slots.count[s];
-        const first = items[0];
-        enterFrame(f, first);
-        if (count === 1) {
-            encodeTreeOps(f);
-            closeChunk(f);
+/** A Schema tree's ops as a chunk of its own. */
+function plainChunk(f: Frame, tree: ChangeTree): void {
+    enterFrame(f, tree);
+    encodeSchemaOps(f);
+    closeChunk(f);
+}
+
+/** `queued[q…end)`, trees of one shape whose class the context has no id for (a subclass that declares nothing): a chunk each. */
+function plainChunks(f: Frame, queued: ChangeTree[], q: number, end: number): void {
+    for (let k = q; k < end; k++) {
+        const member = queued[k];
+        if ((member.flags & IS_NEW) !== 0) member._fullSyncGen = f.genB;
+        plainChunk(f, member);
+    }
+}
+
+/**
+ * End of a pass: every bucket leaves as a run — or as plain chunks, when
+ * nothing joined its first tree or the context has no id for the class.
+ */
+function flushRuns(f: Frame): void {
+    const runs = _runs;
+    for (let b = 0; b < runs.open; b++) {
+        const items = runs.items[b];
+        const count = runs.count[b];
+        const typeId = (count === 1) ? undefined : f.context.getTypeId(items[0].encDescriptor.ctor as typeof Schema);
+        if (typeId === undefined) {
+            plainChunks(f, items, 0, count);
         } else {
-            openRun(f, first, count - 1);
+            enterFrame(f, items[0]);
+            openRun(f, items[0], count - 1, typeId);
             for (let k = 1; k < count; k++) addRunMember(f, items[k]);
             endRun(f);
         }
-        // a disposed state must not stay reachable
-        for (let k = 0; k < count; k++) items[k] = undefined!;
-        slots.desc[s] = undefined;
     }
-    slots.open = 0;
+    runs.clear();
 }
 
 /**
  * Run handling for `trees[seq[s]]` in a view pass. Returns how many further
- * work-list entries were emitted with it (a run of adjacent members), 0 when
- * it was deferred into a slot, -1 when it keeps its own chunk.
+ * work-list entries went with it (the adjacent members of its shape: written
+ * as a run, or deferred into the shape's bucket with it), -1 when it keeps
+ * its own chunk. Same rules as the shared pass: see `encodeQueue`.
+ *
+ * Kept this short so it is inlined into `_emitViewTrees`: with an entity and
+ * its child alternating, every tree of the pass ends in the first `return 0`.
  */
 function viewRun(f: Frame, trees: ChangeTree[], seq: number[], s: number, seqLen: number): number {
-    const slots = _slots;
+    const runs = _runs;
     const tree = trees[seq[s]];
-    if (!tree.isFiltered) return -1;
-    const slot = slots.find(tree);
-    if (slot !== -1) {
-        slots.items[slot][slots.count[slot]++] = tree;
-    } else {
-        const desc = tree.encDescriptor;
-        const low = tree.dirtyLow;
-        // (the caller's peek only ran while no slot was open)
-        if (!peekShapeSeq(trees, seq, s + 1, seqLen, desc, low)) return -1;
-        if (!runEligible(tree) || f.context.getTypeId(tree.ref.constructor) === undefined) return -1;
-        let n = 0;
-        while (s + 1 + n < seqLen) {
-            const next = trees[seq[s + 1 + n]];
-            if (!next.isFiltered || !runContinues(tree, next)) break;
-            n++;
+    if (!tree.isFiltered || !runEligible(tree)) return -1;
+    if (runs.open !== 0) {
+        // its shape's bucket, if the pass has one
+        const b = runs.find(tree.encDescriptor, tree.dirtyLow);
+        if (b !== -1) {
+            if (tree.isNew) tree._fullSyncGen = f.genB; // no parent op inlines it meanwhile
+            runs.items[b][runs.count[b]++] = tree;
+            return 0;
         }
-        if (n > 0 && !peekShapeSeq(trees, seq, s + 1 + n, seqLen, desc, low)) {
-            // adjacent members and nothing further on: straight into the buffer
-            if (tree.isNew) tree._fullSyncGen = f.genB;
-            enterFrame(f, tree);
-            openRun(f, tree, n);
-            for (let k = 1; k <= n; k++) {
-                const member = trees[seq[s + k]];
-                if (member.isNew) member._fullSyncGen = f.genB;
-                addRunMember(f, member);
-            }
-            endRun(f);
-            return n;
-        }
-        if (!slots.take(tree)) return -1;
     }
-    if (tree.isNew) tree._fullSyncGen = f.genB; // no parent op inlines it meanwhile
-    return 0;
+    return viewRunOpen(f, trees, seq, s, seqLen);
+}
+
+/** The rest of `viewRun`, for an eligible tree whose shape has no bucket yet: the same choice as in `encodeQueue`, over a view's work list. */
+function viewRunOpen(f: Frame, trees: ChangeTree[], seq: number[], s: number, seqLen: number): number {
+    const runs = _runs;
+    const tree = trees[seq[s]];
+    let n = 0; // adjacent members
+    while (s + 1 + n < seqLen) {
+        const next = trees[seq[s + 1 + n]];
+        if (!next.isFiltered || !runContinues(tree, next)) break;
+        n++;
+    }
+    const after = s + 1 + n;
+    const direct = n + 1 >= RUN_DIRECT || (seqLen - after <= RUN_PEEK && !peekShapeSeq(trees, seq, after, seqLen, tree));
+    const b = direct ? -1 : runs.take(tree.encDescriptor, tree.dirtyLow);
+    if (b !== -1) {
+        const items = runs.items[b];
+        for (let k = 0; k <= n; k++) {
+            const member = trees[seq[s + k]];
+            if (member.isNew) member._fullSyncGen = f.genB; // no parent op inlines it meanwhile
+            items[k] = member;
+        }
+        runs.count[b] = n + 1;
+        return n;
+    }
+    if (n === 0) return -1;
+    const typeId = f.context.getTypeId(tree.encDescriptor.ctor as typeof Schema);
+    for (let k = 0; k <= n; k++) {
+        const member = trees[seq[s + k]];
+        if (member.isNew) member._fullSyncGen = f.genB;
+        if (typeId === undefined) plainChunk(f, member);
+        else if (k !== 0) addRunMember(f, member);
+        else { enterFrame(f, member); openRun(f, member, n, typeId); }
+    }
+    if (typeId !== undefined) endRun(f);
+    return n;
 }
 
 /**
  * Shared patch loop: one chunk per dirty tree, skipping trees inlined earlier
  * in the pass. Reads flag bits and recorder state directly so the whole
  * per-tree + per-field path fits V8's cumulative inlining budget (no call
- * per tree). Returns how many dirty filtered trees it skipped into `skipped`
- * (when given).
+ * per tree).
+ *
+ * Same-shape runs: a tree joins its shape's bucket if the pass has one.
+ * Otherwise it and the adjacent trees of its shape open the bucket, or are
+ * written where they are: a long block (`RUN_DIRECT`), or one near the end
+ * of the pass that nothing left in it can join (`RUN_PEEK`). That loop is
+ * written out here, and only the opening of a bucket is a call: inlined
+ * together they use up the budget, and the per-member writer is what stays
+ * a call (+4…10 % on a tick of one block).
  */
-function encodeQueue(f: Frame, queue: ChangeQueue, skipped: ChangeTree[] | undefined): number {
-    let nSkipped = 0;
-    const slots = _slots;
-    slots.open = 0;
+function encodeQueue(f: Frame, queue: ChangeQueue): void {
+    const runs = _runs;
+    // (a pass that threw left its buckets open. Checked here and in
+    // `_emitViewTrees`, not once in `_beginPass`: there it cost a tick of one
+    // 200-member run 7 %)
+    if (runs.open !== 0) runs.clear();
     const queued = queue.dense();
     const length = queue.length; // (nothing joins the queue during a pass)
     for (let q = 0; q < length; q++) {
         const tree = queued[q];
         if (tree._fullSyncGen === f.genB) continue;
         const flags = tree.flags;
-        if ((flags & IS_FILTERED) !== 0) { // every op of a filtered tree belongs to the view pass
-            if (skipped !== undefined && tree.has()) skipped[nSkipped++] = tree;
-            continue;
-        }
+        if ((flags & IS_FILTERED) !== 0) continue; // every op of a filtered tree belongs to the view pass
         const isSchema = tree._isSchema;
         if (isSchema ? (tree.dirtyLow | tree.dirtyHigh) === 0 : !tree.has()) continue;
         // only a fresh tree can be inlined by a later parent op → only those need the "emitted" stamp
         if ((flags & IS_NEW) !== 0) tree._fullSyncGen = f.genB;
-        if (isSchema) {
-            // same-shape run: trees of this class with the same dirty primitives.
-            // Cheap checks first — an open slot, or the shape again within the
-            // next few trees — so other ticks never pay the eligibility loop.
-            const slot = (slots.open === 0) ? -1 : slots.find(tree);
-            if (slot !== -1) {
-                slots.items[slot][slots.count[slot]++] = tree;
+        // (a lone tree with no bucket open skips even the eligibility check)
+        if (isSchema && (runs.open !== 0 || q + 1 < length) && runEligible(tree)) {
+            const desc = tree.encDescriptor;
+            if (runs.open !== 0) {
+                const b = runs.find(desc, tree.dirtyLow);
+                if (b !== -1) {
+                    runs.items[b][runs.count[b]++] = tree;
+                    continue;
+                }
+            }
+            let end = q + 1; // one past the adjacent members
+            while (end < length && queued[end]._fullSyncGen !== f.genB && (queued[end].flags & IS_FILTERED) === 0 && runContinues(tree, queued[end])) end++;
+            if (end - q < RUN_DIRECT && deferRun(queued, q, end, length, f.genB)) {
+                q = end - 1; // the members wait with it
                 continue;
             }
-            const desc = tree.encDescriptor;
-            const low = tree.dirtyLow;
-            // (`q + 1 < length`: a lone or last tree skips even the call)
-            if (q + 1 < length && peekShape(queued, q + 1, length, desc, low) && runEligible(tree) && f.context.getTypeId(tree.ref.constructor) !== undefined) {
-                let end = q + 1; // one past the adjacent members
-                while (end < length && queued[end]._fullSyncGen !== f.genB && (queued[end].flags & IS_FILTERED) === 0 && runContinues(tree, queued[end])) end++;
-                if (end > q + 1 && !peekShape(queued, end, length, desc, low)) {
-                    // adjacent members and nothing further on: straight into the buffer
+            if (end > q + 1) {
+                const typeId = f.context.getTypeId(desc.ctor as typeof Schema);
+                if (typeId === undefined) {
+                    plainChunks(f, queued, q, end);
+                } else {
                     enterFrame(f, tree);
-                    openRun(f, tree, end - q - 1);
+                    openRun(f, tree, end - q - 1, typeId);
                     for (let k = q + 1; k < end; k++) {
                         const member = queued[k];
                         if ((member.flags & IS_NEW) !== 0) member._fullSyncGen = f.genB;
                         addRunMember(f, member);
                     }
                     endRun(f);
-                    q = end - 1; // the members are done
-                    continue;
                 }
-                if (slots.take(tree)) continue;
+                q = end - 1; // the members are done
+                continue;
             }
         }
         enterFrame(f, tree);
@@ -1162,8 +1164,30 @@ function encodeQueue(f: Frame, queue: ChangeQueue, skipped: ChangeTree[] | undef
         else encodeKeyedOps(f);
         closeChunk(f);
     }
-    if (slots.open !== 0) flushSlots(f);
-    return nSkipped;
+    if (runs.open !== 0) flushRuns(f);
+}
+
+/**
+ * `queued[q…end)`: an eligible tree and the adjacent members of its shape,
+ * which has no bucket yet. Opens it and puts them in — unless the pass is
+ * about to end with nothing left that can join them, or their class has all
+ * the buckets it gets: false, and they are written where they are.
+ */
+function deferRun(queued: ChangeTree[], q: number, end: number, length: number, genB: number): boolean {
+    const runs = _runs;
+    const tree = queued[q];
+    if (length - end <= RUN_PEEK && !peekShape(queued, end, length, tree, genB)) return false;
+    const b = runs.take(tree.encDescriptor, tree.dirtyLow);
+    if (b === -1) return false;
+    const items = runs.items[b];
+    items[0] = tree;
+    for (let k = q + 1; k < end; k++) {
+        const member = queued[k];
+        if ((member.flags & IS_NEW) !== 0) member._fullSyncGen = genB; // no parent op inlines it meanwhile
+        items[k - q] = member;
+    }
+    runs.count[b] = end - q;
+    return true;
 }
 
 /**

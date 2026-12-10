@@ -7,7 +7,6 @@ import { type KeyedRecorder, freeIndex, keyedValueAt, releaseQuarantine } from "
 import {
     createStreamableState,
     streamDropView,
-    streamRouteAdd,
     streamRouteRemove,
     type StreamableState,
 } from "../../encoder/streaming.js";
@@ -111,14 +110,9 @@ export class SetSchema<V=any> implements Collection<number, V>, IRef {
         this.$items.set(index, value);
         this.indexByValue.set(value, index);
 
-        // Streaming-mode ADD: route into per-view or broadcast pending
-        // instead of the tree's recorder. See MapSchema.set for the same
-        // branch / rationale.
-        if (tree.isStreamCollection) {
-            if (tree.root !== undefined) {
-                streamRouteAdd(this, tree.root, index);
-            }
-        } else if (tree.tracking) {
+        // Streaming-mode ADD: not recorded on the tree — `setParent` below
+        // queues it for each subscribed view. See MapSchema.set.
+        if (tree.tracking && !tree.isStreamCollection) {
             (tree.rec as KeyedRecorder).add(index, OPERATION.ADD);
             tree.touch();
         }
@@ -283,7 +277,7 @@ export class SetSchema<V=any> implements Collection<number, V>, IRef {
         }
     }
 
-    // ─── Streamable interface (Encoder priority / broadcast pass) ──────
+    // ─── Streamable interface (Encoder priority pass) ──────────────────
 
     _dropView(viewId: number): void {
         streamDropView(this, viewId);

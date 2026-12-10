@@ -412,7 +412,7 @@ export const Metadata = {
      * `@type({ stream: X, priority: fn })`), looked up at stream-attach
      * time to seed the instance's `_stream.priority` slot. The callback
      * signature is `(view: StateView, element: V) => number` — only fires
-     * during `encodeView`, broadcast mode emits FIFO regardless.
+     * during `encodeView`.
      */
     setStreamPriority(
         metadata: Metadata,

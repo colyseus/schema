@@ -1,9 +1,11 @@
 import * as assert from "assert";
-import { Schema, type, ArraySchema, StreamSchema, StateView, schema, t, SchemaType } from "../src";
+import { Schema, type, ArraySchema, Encoder, StreamSchema, StateView, schema, t, SchemaType } from "../src";
 import {
     createClientWithView,
+    createInstanceFromReflection,
     encodeMultiple,
     getEncoder,
+    joinSlices,
 } from "./Schema";
 
 describe("Type: StreamSchema", () => {
@@ -659,164 +661,180 @@ describe("Type: StreamSchema", () => {
 
     });
 
-    describe("broadcast mode (no StateView)", () => {
+    describe("delivery is per view only", () => {
+        const Entity = schema({ x: t.number(), name: t.string() }, "PerViewEntity");
+        const State = schema({ tick: t.number(), entities: t.stream(Entity) }, "PerViewState");
+        type StateT = SchemaType<typeof State>;
+        type EntityT = SchemaType<typeof Entity>;
 
-        it("add() + encode() without a view syncs elements", () => {
-            class Entity extends Schema {
-                @type("number") x: number = 0;
-            }
-            class State extends Schema {
-                @type({ stream: Entity }) entities = new StreamSchema<Entity>();
-            }
+        const mk = (x: number): EntityT => new Entity().assign({ x, name: "e" + x });
+        const names = (decoded: any) => decoded.entities.toArray().map((e: EntityT) => e.name);
 
-            const state = new State();
+        /** One patch, the way a room sends it: the shared slice to everyone, plus each view's own. */
+        function patch(encoder: Encoder, viewless: any[], viewed: any[]) {
+            const it = { offset: 0 };
+            const shared = encoder.encode(it).slice();
+            for (const decoded of viewless) decoded.decode(shared);
+            for (const client of viewed) {
+                client.state.decode(joinSlices(encoder.encodeView(client.view, it.offset, it)));
+            }
+            encoder.discardChanges();
+        }
+
+        function fullSync(encoder: Encoder, client: any) {
+            const it = { offset: 0 };
+            encoder.encodeAll(it);
+            client.state.decode(joinSlices(encoder.encodeAllView(client.view, it.offset, it)));
+            client.needFullEncode = false;
+        }
+
+        /** console.warn / console.error lines printed while `fn` runs. */
+        function problems(fn: () => void): string[] {
+            const lines: string[] = [];
+            const warn = console.warn, error = console.error;
+            console.warn = console.error = (...args: any[]) => { lines.push(args.map(String).join(" ")); };
+            try { fn(); } finally { console.warn = warn; console.error = error; }
+            return lines;
+        }
+
+        it("a client without a view receives no stream elements", () => {
+            const state: StateT = new State();
             const encoder = getEncoder(state);
 
-            state.entities.add(new Entity().assign({ x: 1 }));
-            state.entities.add(new Entity().assign({ x: 2 }));
+            const decoded: any = createInstanceFromReflection(state);
+            decoded.decode(encoder.encodeAll());
 
-            const decoded = new State();
-            decoded.decode(state.encodeAll());
-            decoded.decode(state.encode());
+            const e = mk(1);
+            state.entities.add(e);
+            state.entities.add(mk(2));
 
-            assert.strictEqual(decoded.entities.length, 2);
-            const arr = decoded.entities.toArray();
-            assert.strictEqual(arr[0].x, 1);
-            assert.strictEqual(arr[1].x, 2);
-        });
+            const lines = problems(() => {
+                state.tick = 1;
+                patch(encoder, [decoded], []);
+                e.x = 50;                       // a change to an element nobody holds
+                state.entities.remove(e);
+                state.tick = 2;
+                patch(encoder, [decoded], []);
+            });
 
-        it("maxPerTick caps broadcast ADDs per shared tick", () => {
-            class Entity extends Schema {
-                @type("number") id: number = 0;
-            }
-            class State extends Schema {
-                @type({ stream: Entity }) entities = new StreamSchema<Entity>();
-            }
-
-            const state = new State();
-            state.entities.maxPerTick = 3;
-            const encoder = getEncoder(state);
-
-            const decoded = new State();
-            decoded.decode(state.encodeAll());
-
-            for (let i = 0; i < 10; i++) {
-                state.entities.add(new Entity().assign({ id: i }));
-            }
-
-            decoded.decode(state.encode());
-            assert.strictEqual(decoded.entities.length, 3);
-
-            decoded.decode(state.encode());
-            assert.strictEqual(decoded.entities.length, 6);
-
-            decoded.decode(state.encode());
-            assert.strictEqual(decoded.entities.length, 9);
-
-            decoded.decode(state.encode());
-            assert.strictEqual(decoded.entities.length, 10);
-        });
-
-        it("broadcast remove() before sent drops silently", () => {
-            class Entity extends Schema {
-                @type("number") id: number = 0;
-            }
-            class State extends Schema {
-                @type({ stream: Entity }) entities = new StreamSchema<Entity>();
-            }
-
-            const state = new State();
-            state.entities.maxPerTick = 1;
-            const encoder = getEncoder(state);
-
-            const decoded = new State();
-            decoded.decode(state.encodeAll());
-
-            const e1 = new Entity().assign({ id: 1 });
-            const e2 = new Entity().assign({ id: 2 });
-            state.entities.add(e1);
-            state.entities.add(e2);
-            state.entities.remove(e2);
-
-            decoded.decode(state.encode());
-            decoded.decode(state.encode());
-
-            assert.strictEqual(decoded.entities.length, 1);
-            assert.strictEqual(decoded.entities.toArray()[0].id, 1);
-        });
-
-        it("broadcast remove() after sent emits DELETE", () => {
-            class Entity extends Schema {
-                @type("number") id: number = 0;
-            }
-            class State extends Schema {
-                @type({ stream: Entity }) entities = new StreamSchema<Entity>();
-            }
-
-            const state = new State();
-            const encoder = getEncoder(state);
-
-            const decoded = new State();
-            decoded.decode(state.encodeAll());
-
-            const e1 = new Entity().assign({ id: 1 });
-            state.entities.add(e1);
-
-            decoded.decode(state.encode());
-            assert.strictEqual(decoded.entities.length, 1);
-
-            state.entities.remove(e1);
-            decoded.decode(state.encode());
+            assert.strictEqual(decoded.tick, 2);
             assert.strictEqual(decoded.entities.length, 0);
+            assert.deepStrictEqual(lines, []);
+            assert.strictEqual(encoder.hasChanges, false, "no view is owed anything");
+
+            // neither does a full state
+            const late: any = createInstanceFromReflection(state);
+            late.decode(encoder.encodeAll());
+            assert.strictEqual(late.entities.length, 0);
         });
 
-        it("broadcast mutable elements propagate field changes", () => {
-            class Entity extends Schema {
-                @type("number") x: number = 0;
-            }
-            class State extends Schema {
-                @type({ stream: Entity }) entities = new StreamSchema<Entity>();
-            }
-
-            const state = new State();
+        it("a viewless client next to a subscribed one stays consistent", () => {
+            const state: StateT = new State();
             const encoder = getEncoder(state);
 
-            const decoded = new State();
-            decoded.decode(state.encodeAll());
+            const spectator: any = createInstanceFromReflection(state);
+            spectator.decode(encoder.encodeAll());
 
-            const e = new Entity().assign({ x: 0 });
-            state.entities.add(e);
+            const es = [0, 1, 2].map(mk);
+            es.forEach((e) => state.entities.add(e));
 
-            decoded.decode(state.encode());
-            assert.strictEqual(decoded.entities.toArray()[0].x, 0);
+            const player = createClientWithView(state);
+            player.view.subscribe(state.entities);
+            fullSync(encoder, player);
 
-            e.x = 42;
-            decoded.decode(state.encode());
-            assert.strictEqual(decoded.entities.toArray()[0].x, 42);
+            const lines = problems(() => {
+                patch(encoder, [spectator], [player]);
+                es[1].x = 77;
+                state.entities.remove(es[0]);
+                state.entities.add(mk(3));
+                patch(encoder, [spectator], [player]);
+            });
+
+            assert.deepStrictEqual(names(player.state), ["e1", "e2", "e3"]);
+            assert.strictEqual(player.state.entities.toArray()[0].x, 77);
+            assert.strictEqual(spectator.entities.length, 0);
+            assert.deepStrictEqual(lines, []);
         });
 
-        it("broadcast static elements suppress field changes", () => {
-            const Entity = schema({ x: t.number() }, "Entity");
-            const State = schema({ entities: t.stream(Entity).fullStateOnly() }, "State");
-
-            const state: SchemaType<typeof State> = new State();
+        it("a view joining later is sent everything, through its own backlog", () => {
+            const state: StateT = new State();
+            state.entities.maxPerTick = 2;
             const encoder = getEncoder(state);
 
-            const decoded: SchemaType<typeof State> = new State();
-            decoded.decode(state.encodeAll());
+            const first = createClientWithView(state);
+            first.view.subscribe(state.entities);
+            for (let i = 0; i < 5; i++) state.entities.add(mk(i));
+            for (let i = 0; i < 3; i++) encodeMultiple(encoder, state, [first]);
+            assert.strictEqual(first.state.entities.length, 5);
 
-            const e: SchemaType<typeof Entity> = new Entity();
-            e.x = 7;
-            state.entities.add(e);
-
-            decoded.decode(state.encode());
-            assert.strictEqual(decoded.entities.toArray()[0].x, 7);
-
-            e.x = 999;
-            decoded.decode(state.encode());
-            assert.strictEqual(decoded.entities.toArray()[0].x, 7);
+            const late = createClientWithView(state);
+            late.view.subscribe(state.entities);
+            encodeMultiple(encoder, state, [first, late]);
+            assert.strictEqual(late.state.entities.length, 2, "its own budget, from the start");
+            encodeMultiple(encoder, state, [first, late]);
+            encodeMultiple(encoder, state, [first, late]);
+            assert.deepStrictEqual(names(late.state), names(first.state));
         });
 
+        it("elements added before the Encoder existed reach a subscriber", () => {
+            const state: StateT = new State();
+            state.entities.add(mk(1));
+            state.entities.add(mk(2));
+
+            const encoder = getEncoder(state);
+            const client = createClientWithView(state);
+            client.view.subscribe(state.entities);
+
+            encodeMultiple(encoder, state, [client]);
+            assert.deepStrictEqual(names(client.state), ["e1", "e2"]);
+        });
+
+        it("view.add() of the state does not deliver the stream's elements", () => {
+            const state: StateT = new State();
+            const encoder = getEncoder(state);
+            const es = [0, 1, 2].map(mk);
+            es.forEach((e) => state.entities.add(e));
+
+            // a state no client has seen yet, and one that has been through a tick
+            const early = createClientWithView(state);
+            early.view.add(state);
+            encodeMultiple(encoder, state, [early]);
+            assert.strictEqual(early.state.entities.length, 0);
+            assert.strictEqual(early.view.has(es[0]), false);
+
+            const late = createClientWithView(state);
+            late.view.add(state);
+            encodeMultiple(encoder, state, [early, late]);
+            assert.strictEqual(late.state.entities.length, 0);
+
+            // adding the elements does
+            early.view.add(es[0]);
+            encodeMultiple(encoder, state, [early, late]);
+            assert.deepStrictEqual(names(early.state), ["e0"]);
+
+            state.entities.remove(es[0]);
+            encodeMultiple(encoder, state, [early, late]);
+            assert.strictEqual(early.state.entities.length, 0);
+        });
+
+        it("a patch that outgrows the buffer loses no element", () => {
+            const state: StateT = new State();
+            state.entities.maxPerTick = 200;
+            const encoder = new Encoder(state, undefined, 64);
+
+            const client = createClientWithView(state, new StateView(), encoder);
+            client.view.subscribe(state.entities);
+            fullSync(encoder, client);
+
+            for (let i = 0; i < 150; i++) state.entities.add(mk(i));
+
+            const sizeBefore = encoder.sharedBuffer.byteLength;
+            const lines = problems(() => patch(encoder, [], [client]));
+            assert.ok(encoder.sharedBuffer.byteLength > sizeBefore, "the patch did outgrow the buffer");
+            assert.deepStrictEqual(lines, []);
+            assert.strictEqual(client.state.entities.length, 150);
+            assert.strictEqual(encoder.hasChanges, false);
+        });
     });
 
     it("two views with different per-view state see different orderings", () => {

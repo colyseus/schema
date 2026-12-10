@@ -226,6 +226,14 @@ shared `encode` and one `encodeView` per client into the same buffer, then
   buffer + presence, nested inventories with ref replacement, tiny state
   broadcast to 100/1000 clients, owner-only (`@view()`) and party (`@view(1)`)
   fields with 100/500 connected clients.
+- `many-classes` — 1920 entities of K classes (2 / 5 / 24: an entity list in
+  an ECS style, a third of them subclasses of one base in a shared map), each
+  tick dirtying one of M field sets per entity. `mixed` takes the classes in
+  turn, `grouped` sorts them by class and field set (what the encoder's
+  same-shape runs can reach at best), `wide` gives two classes eight number
+  fields dirtied in 40 / 250 combinations (the cost of looking a field set
+  up among a class's many). Set and read loops over all the classes, encode,
+  decode, 2 / 16 full views, and a spawn / despawn per class.
 
 Results and the optimization round they drove: `bench/realworld-results.md`;
 the rows where v6 still trails v5, with causes and next experiments:

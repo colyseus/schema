@@ -15,7 +15,6 @@ import type { KeyedRecorder } from "../../encoder/KeyedRecorder.js";
 import {
     createStreamableState,
     streamDropView,
-    streamRouteAdd,
     streamRouteClear,
     streamRouteRemove,
     type StreamableState,
@@ -29,7 +28,13 @@ import type { Schema } from "../../Schema.js";
  * Designed for ECS-style use cases where many entities spawn/despawn each
  * tick and the full set won't fit in one encode budget. Adds are queued
  * per-client and drained in priority order (callback on StateView) up to
- * `maxPerTick` per encode pass. Field mutations on already-sent elements
+ * `maxPerTick` per encode pass.
+ *
+ * Elements reach a client only through its `StateView`: subscribe the view
+ * to the stream (`view.subscribe(stream)`) or add elements one by one
+ * (`view.add(element)`). A client without a view receives none of them.
+ *
+ * Field mutations on already-sent elements
  * propagate through the normal reliable channel without consuming the
  * per-tick budget. Chain `.fullStateOnly()` on the field builder to suppress
  * post-add mutation tracking entirely.
@@ -57,14 +62,14 @@ export class StreamSchema<V = any> implements IRef {
     protected _itemIndex: Map<V, number> = new Map();
 
     /**
-     * Streamable state — holds per-view and broadcast bookkeeping. Lazily
+     * Streamable state — holds the per-view bookkeeping. Lazily
      * allocated when the stream is attached to a Root (or when the user
      * touches `maxPerTick`). `undefined` on detached streams so
      * construction is cheap.
      */
     _stream?: StreamableState;
 
-    /** Max element ADDs emitted per encode tick (per view, or broadcast). */
+    /** Max element ADDs emitted per encode tick, per view. */
     get maxPerTick(): number {
         return this._stream?.maxPerTick ?? 32;
     }
@@ -76,7 +81,7 @@ export class StreamSchema<V = any> implements IRef {
      * Per-view priority callback. Initialized from the schema declaration
      * (`.priority(fn)` or `@type({ stream, priority })`); assigning here
      * overrides the class-level default for this instance. Only fires
-     * during `encodeView` — broadcast mode drains FIFO.
+     * during `encodeView`.
      */
     get priority(): ((view: any, element: V) => number) | undefined {
         return this._stream?.priority as ((view: any, element: V) => number) | undefined;
@@ -151,11 +156,11 @@ export class StreamSchema<V = any> implements IRef {
 
         // Attach element as a child — assigns $refId and wires the parent
         // chain so the element's own ChangeTree participates in encoding.
+        // Attaching also queues the element for every subscribed view.
         if (refTreeOf(value) !== undefined) {
             refTreeOf(value).setParent(this, root, position, tree);
         }
 
-        if (root !== undefined) streamRouteAdd(this, root, position);
         return position;
     }
 
@@ -243,10 +248,26 @@ export class StreamSchema<V = any> implements IRef {
         }
     }
 
-    [$resyncPrune](): void {
-        // Stream contents are delivered by the trickle/priority pass, NOT
-        // by full-sync (encodeAll carries none of them) — a snapshot is not
-        // authoritative for streams, so absence ≠ deleted. Never prune.
+    /**
+     * A view's full sync carries every element that view was sent, so the
+     * snapshot is authoritative: an element it omits was removed (or hidden
+     * from the view) while the client was away. Elements still in the view's
+     * backlog were never on the client.
+     */
+    [$resyncPrune](
+        visited: Set<number | string>,
+        prune: (value: V, identity: number | string) => void,
+        keep: (value: V) => void,
+    ): void {
+        let toDelete: number[] | null = null;
+        this.$items.forEach((value, position) => {
+            if (visited.has(position)) { keep(value); return; }
+            (toDelete ??= []).push(position);
+            prune(value, position);
+        });
+        if (toDelete !== null) {
+            for (let i = 0; i < toDelete.length; i++) { this[$deleteByIndex](toDelete[i]); }
+        }
     }
 
     toArray(): V[] {
@@ -270,7 +291,7 @@ export class StreamSchema<V = any> implements IRef {
         return cloned;
     }
 
-    // ─── Streamable interface (Encoder priority / broadcast pass) ──────
+    // ─── Streamable interface (Encoder priority pass) ──────────────────
 
     _dropView(viewId: number): void {
         streamDropView(this, viewId);

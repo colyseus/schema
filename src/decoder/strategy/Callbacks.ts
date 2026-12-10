@@ -1,7 +1,7 @@
 import { Metadata } from "../../Metadata.js";
 import { refIdOf, decodedRefIdOf } from "../../encoder/ChangeTree.js";
 import { valueIfSet } from "../../encoder/EncodeDescriptor.js";
-import { Collection, NonFunctionPropNames, CollectionLike } from "../../types/HelperTypes.js";
+import { NonFunctionPropNames, CollectionLike } from "../../types/HelperTypes.js";
 import type { IRef, Ref } from "../../encoder/ChangeTree.js";
 import { Decoder } from "../Decoder.js";
 import { DataChange } from "../DecodeOperation.js";
@@ -10,7 +10,7 @@ import { Schema } from "../../Schema.js";
 import { $dispatchedGen, $listenedOnly, $onChange, $onRemove } from "../../types/symbols.js";
 import { MapSchema } from "../../types/custom/MapSchema.js";
 import { ArraySchema } from "../../types/custom/ArraySchema.js";
-import { getDecoderStateCallbacks, type SchemaCallbackProxy } from "./getDecoderStateCallbacks.js";
+import { callWithExistingItems, getDecoderStateCallbacks, type SchemaCallbackProxy } from "./getDecoderStateCallbacks.js";
 import { getRawChangesCallback } from "./RawChanges.js";
 import type { CollectionCallbacks, SchemaCallbacks } from "../ReferenceTracker.js";
 
@@ -114,9 +114,7 @@ export class StateCallbackStrategy<TState extends IRef> {
             immediate = immediate && this.isTriggering === false;
 
             if (operation === OPERATION.ADD && immediate) {
-                (collection as Collection<any, any>).forEach((value: any, key: any) => {
-                    handler(value, key);
-                });
+                callWithExistingItems(collection, handler as (value: any, key: any) => void);
             }
 
             return this.addCallback(refIdOf(collection)!, operation, handler);

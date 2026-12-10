@@ -9,7 +9,6 @@ import { Collection } from "../HelperTypes.js";
 import {
     createStreamableState,
     streamDropView,
-    streamRouteAdd,
     streamRouteRemove,
     type StreamableState,
 } from "../../encoder/streaming.js";
@@ -86,7 +85,7 @@ export class MapSchema<V=any, K extends string | number = string> implements Map
      * Per-view priority callback for `.stream()` maps. Initialized from the
      * schema declaration (`t.map(X).stream().priority(fn)` or `@type({ map,
      * priority })`); assigning here overrides for this instance. Only fires
-     * during `encodeView` — broadcast mode drains FIFO.
+     * during `encodeView`.
      */
     get priority(): ((view: any, element: V) => number) | undefined {
         return this._stream?.priority as ((view: any, element: V) => number) | undefined;
@@ -243,16 +242,12 @@ export class MapSchema<V=any, K extends string | number = string> implements Map
 
         this.$items.set(key, value);
 
-        // Streaming-mode ADD: route the new entry into per-view or broadcast
-        // pending instead of recording on the tree. The encoder's priority /
-        // broadcast pass will drain up to `maxPerTick` per tick. REPLACE
-        // and DELETE_AND_ADD fall through to the normal recorder path — the
-        // old value is already being emitted, so the swap just mutates.
-        if (operation === OPERATION.ADD && tree.isStreamCollection) {
-            if (tree.root !== undefined) {
-                streamRouteAdd(this, tree.root, index);
-            }
-        } else if (tree.tracking) {
+        // Streaming-mode ADD: not recorded on the tree. `setParent` below
+        // queues the entry for each subscribed view, and the encoder's
+        // priority pass drains up to `maxPerTick` of them per tick. REPLACE
+        // and DELETE_AND_ADD take the normal recorder path — the old value
+        // is already being emitted, so the swap just mutates.
+        if (tree.tracking && !(operation === OPERATION.ADD && tree.isStreamCollection)) {
             (tree.rec as KeyedRecorder).add(index, operation);
             tree.touch();
         }
@@ -487,7 +482,7 @@ export class MapSchema<V=any, K extends string | number = string> implements Map
         }
     }
 
-    // ─── Streamable interface (Encoder priority / broadcast pass) ──────
+    // ─── Streamable interface (Encoder priority pass) ──────────────────
 
     _dropView(viewId: number): void {
         streamDropView(this, viewId);

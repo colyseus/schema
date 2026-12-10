@@ -8,7 +8,7 @@ import {
 
 describe("Streamable CollectionSchema (t.collection(X).stream())", () => {
 
-    it("maxPerTick caps broadcast ADDs per shared tick", () => {
+    it("maxPerTick caps ADDs per tick for a subscribed view", () => {
         const Entity = schema({ id: t.number() }, "Entity");
         const State = schema({ entities: t.collection(Entity).stream() }, "State");
 
@@ -16,8 +16,8 @@ describe("Streamable CollectionSchema (t.collection(X).stream())", () => {
         state.entities.maxPerTick = 2;
         const encoder = getEncoder(state);
 
-        const decoded: SchemaType<typeof State> = new State();
-        decoded.decode(state.encodeAll());
+        const client = createClientWithView(state);
+        client.view.subscribe(state.entities);
 
         for (let i = 0; i < 5; i++) {
             const e: SchemaType<typeof Entity> = new Entity();
@@ -25,14 +25,14 @@ describe("Streamable CollectionSchema (t.collection(X).stream())", () => {
             state.entities.add(e);
         }
 
-        decoded.decode(state.encode());
-        assert.strictEqual(decoded.entities.size, 2);
+        encodeMultiple(encoder, state, [client]);
+        assert.strictEqual(client.state.entities.size, 2);
 
-        decoded.decode(state.encode());
-        assert.strictEqual(decoded.entities.size, 4);
+        encodeMultiple(encoder, state, [client]);
+        assert.strictEqual(client.state.entities.size, 4);
 
-        decoded.decode(state.encode());
-        assert.strictEqual(decoded.entities.size, 5);
+        encodeMultiple(encoder, state, [client]);
+        assert.strictEqual(client.state.entities.size, 5);
     });
 
     it("priority sort per StateView", () => {
@@ -75,8 +75,8 @@ describe("Streamable CollectionSchema (t.collection(X).stream())", () => {
         state.entities.maxPerTick = 1;
         const encoder = getEncoder(state);
 
-        const decoded: SchemaType<typeof State> = new State();
-        decoded.decode(state.encodeAll());
+        const client = createClientWithView(state);
+        client.view.subscribe(state.entities);
 
         const e1: SchemaType<typeof Entity> = new Entity(); e1.id = 1;
         const e2: SchemaType<typeof Entity> = new Entity(); e2.id = 2;
@@ -86,13 +86,13 @@ describe("Streamable CollectionSchema (t.collection(X).stream())", () => {
         // e2 was pending but never emitted — silent drop.
         state.entities.delete(e2);
 
-        decoded.decode(state.encode());
-        decoded.decode(state.encode());
-        assert.strictEqual(decoded.entities.size, 1);
+        encodeMultiple(encoder, state, [client]);
+        encodeMultiple(encoder, state, [client]);
+        assert.strictEqual(client.state.entities.size, 1);
 
         state.entities.delete(e1);
-        decoded.decode(state.encode());
-        assert.strictEqual(decoded.entities.size, 0);
+        encodeMultiple(encoder, state, [client]);
+        assert.strictEqual(client.state.entities.size, 0);
     });
 
 });

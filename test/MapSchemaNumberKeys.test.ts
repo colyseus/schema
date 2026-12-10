@@ -295,18 +295,19 @@ describe("MapSchema: number keys", () => {
         const S = schema({ entities: t.map(Entity, { key: "number" }).stream() }, "S");
         const state: SchemaType<typeof S> = new S();
         state.entities.maxPerTick = 2;
-        const decoded: SchemaType<typeof S> = new S();
-        decoded.decode(getEncoder(state).encodeAll());
+        const encoder = getEncoder(state);
+        const client = createClientWithView(state);
+        client.view.subscribe(state.entities);
 
         for (let i = 0; i < 3; i++) state.entities.set(i * 10, new Entity().assign({ id: i }));
-        decoded.decode(getEncoder(state).encode());
-        assert.deepStrictEqual(Array.from(decoded.entities.keys()), [0, 10]);
-        decoded.decode(getEncoder(state).encode());
-        assert.deepStrictEqual(Array.from(decoded.entities.keys()), [0, 10, 20]);
+        encodeMultiple(encoder, state, [client]);
+        assert.deepStrictEqual(Array.from(client.state.entities.keys()), [0, 10]);
+        encodeMultiple(encoder, state, [client]);
+        assert.deepStrictEqual(Array.from(client.state.entities.keys()), [0, 10, 20]);
 
         state.entities.delete(10);
-        decoded.decode(getEncoder(state).encode());
-        assert.deepStrictEqual(Array.from(decoded.entities.keys()), [0, 20]);
+        encodeMultiple(encoder, state, [client]);
+        assert.deepStrictEqual(Array.from(client.state.entities.keys()), [0, 20]);
     });
 
     it("fixed-width key types: int32 / uint8 / float64", () => {

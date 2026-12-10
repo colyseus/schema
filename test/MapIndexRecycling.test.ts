@@ -6,7 +6,7 @@ import {
 import type { KeyedRecorder } from "../src/encoder/KeyedRecorder";
 import {
     createClientWithView, createInstanceFromReflection, encodeAllForView, encodeMultiple,
-    getDecoder, getEncoder,
+    getDecoder, getEncoder, joinSlices,
 } from "./Schema";
 
 class Item extends Schema {
@@ -553,19 +553,18 @@ describe("MapSchema wire-index recycling", () => {
             const State = schema({ entities: t.map(Entity).stream() }, "State");
             const state: any = new State();
             const encoder = getEncoder(state);
-            const decoded: any = new State();
-            decoded.decode(state.encodeAll());
+            const client: any = createClientWithView(state);
+            client.view.subscribe(state.entities);
             for (const k of ["a", "b"]) state.entities.set(k, new Entity().assign({ id: 1 }));
-            decoded.decode(state.encode());
+            encodeMultiple(encoder, state, [client]);
             state.entities.delete("a");
-            decoded.decode(state.encode());
-            decoded.decode(state.encode());
+            encodeMultiple(encoder, state, [client]);
+            encodeMultiple(encoder, state, [client]);
             state.entities.set("c", new Entity().assign({ id: 2 }));
             assert.strictEqual(state.entities.indexByKey.get("c"), 2);
             assert.strictEqual(recOf(state.entities)?.free, undefined);
-            decoded.decode(state.encode());
-            assert.deepStrictEqual(decoded.toJSON(), state.toJSON());
-            void encoder;
+            encodeMultiple(encoder, state, [client]);
+            assert.deepStrictEqual(client.state.toJSON(), state.toJSON());
         });
 
         it("StreamSchema positions stay monotonic; Set / Collection reuse (test/SetIndexRecycling)", () => {
@@ -575,24 +574,26 @@ describe("MapSchema wire-index recycling", () => {
                 @type({ stream: Item }) stream = new StreamSchema<Item>();
             }
             const state = new State();
-            const client = createInstanceFromReflection(state);
+            const encoder = getEncoder(state);
+            const client = createClientWithView(state);
+            client.view.subscribe(state.stream);
             state.set.add("a");
             state.collection.add("a");
             const first = new Item();
             state.stream.add(first);
-            client.decode(state.encode());
+            encodeMultiple(encoder, state, [client]);
             state.set.delete("a");
             state.collection.delete("a");
             state.stream.remove(first);
-            client.decode(state.encode());
+            encodeMultiple(encoder, state, [client]);
             state.set.add("b");
             state.collection.add("b");
             state.stream.add(new Item());
-            client.decode(state.encode());
+            encodeMultiple(encoder, state, [client]);
             assert.strictEqual((state.set as any).nextIndex, 1);
             assert.strictEqual((state.collection as any).nextIndex, 1);
             assert.strictEqual((state.stream as any).$nextPosition, 2);
-            assert.deepStrictEqual(client.toJSON(), state.toJSON());
+            assert.deepStrictEqual(client.state.toJSON(), state.toJSON());
         });
 
         // Design §4: the decoder fix that Set / Collection / Stream index recycling needs.
@@ -627,7 +628,18 @@ describe("MapSchema wire-index recycling", () => {
                     @type(decl as any) items = make();
                     @type([Item]) burn = new ArraySchema<Item>();
                 }
-                // attach first: a stream routes an element only once it has a Root
+                // a stream's elements go out through a view; the others in the shared patch
+                const send = (server: State) => {
+                    const encoder = getEncoder(server);
+                    if (kind !== "StreamSchema") {
+                        client.decode(encoder.encode());
+                    } else {
+                        const it = { offset: 0 };
+                        encoder.encode(it);
+                        client.decode(joinSlices(encoder.encodeView(new StateView().subscribe(server.items as any), it.offset, it)));
+                    }
+                    encoder.discardChanges();
+                };
                 const server1 = new State();
                 const client = createInstanceFromReflection(server1);
                 // use up refIds (pushed and cleared in one tick, so the client never
@@ -636,7 +648,7 @@ describe("MapSchema wire-index recycling", () => {
                 server1.burn.clear();
                 const first = new Item().assign({ v: 1 });
                 add(server1.items, first);
-                client.decode(server1.encode());
+                send(server1);
                 const decoder = getDecoder(client);
                 const firstRefId = first[$refId];
                 assert.strictEqual(decoder.root.refCount.get(firstRefId), 1);
@@ -645,10 +657,10 @@ describe("MapSchema wire-index recycling", () => {
                 // for the root and the collections, and an id the client does not know
                 // for the replacement child, which lands on `first`'s index 0
                 const server2 = new State();
-                const encoder2 = getEncoder(server2);
+                getEncoder(server2);
                 const second = new Item().assign({ v: 2 });
                 add(server2.items, second);
-                client.decode(encoder2.encode());
+                send(server2);
 
                 const values = Array.from((client.items as any).values()) as Item[];
                 assert.deepStrictEqual(values.map((v) => v.v), [2]);

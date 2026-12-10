@@ -316,6 +316,14 @@ export class Schema<C = any> implements IRef {
                             arraySchema.push(value[i]);
                         }
                     }
+
+                } else if (collectionType === "stream") {
+                    const streamSchema = this[fieldName] as any;
+                    for (let i = 0; i < value.length; i++) {
+                        const childInstance = new (childType as typeof Schema)();
+                        childInstance.restore(value[i]);
+                        streamSchema.add(childInstance);
+                    }
                 }
             }
         }

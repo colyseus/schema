@@ -372,7 +372,7 @@ export interface ParentEntry {
 export const IS_FILTERED = 1, IS_VISIBILITY_SHARED = 2, IS_NEW = 4;
 export const IS_UNRELIABLE = 8, IS_PATCH_ONLY = 16, IS_FULL_STATE_ONLY = 32;
 // Collection tree attached to a parent field annotated `.stream()` —
-// drives the encoder's priority/broadcast pass. Set in inheritedFlags
+// drives the encoder's per-view priority pass. Set in inheritedFlags
 // so both `t.stream(X)` (via StreamSchema's `$isStream` brand) and
 // `t.map(X).stream()` / `t.set(X).stream()` route through the same
 // emission machinery.

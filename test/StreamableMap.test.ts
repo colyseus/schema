@@ -8,7 +8,7 @@ import {
 
 describe("Streamable MapSchema (t.map(X).stream())", () => {
 
-    it("maxPerTick caps broadcast ADDs per shared tick", () => {
+    it("maxPerTick caps ADDs per tick for a subscribed view", () => {
         const Entity = schema({ id: t.number() }, "Entity");
         const State = schema({ entities: t.map(Entity).stream() }, "State");
 
@@ -16,8 +16,8 @@ describe("Streamable MapSchema (t.map(X).stream())", () => {
         state.entities.maxPerTick = 2;
         const encoder = getEncoder(state);
 
-        const decoded: SchemaType<typeof State> = new State();
-        decoded.decode(state.encodeAll());
+        const client = createClientWithView(state);
+        client.view.subscribe(state.entities);
 
         for (let i = 0; i < 5; i++) {
             const e: SchemaType<typeof Entity> = new Entity();
@@ -25,37 +25,39 @@ describe("Streamable MapSchema (t.map(X).stream())", () => {
             state.entities.set(`e${i}`, e);
         }
 
-        decoded.decode(state.encode());
-        assert.strictEqual(decoded.entities.size, 2);
+        encodeMultiple(encoder, state, [client]);
+        assert.strictEqual(client.state.entities.size, 2);
 
-        decoded.decode(state.encode());
-        assert.strictEqual(decoded.entities.size, 4);
+        encodeMultiple(encoder, state, [client]);
+        assert.strictEqual(client.state.entities.size, 4);
 
-        decoded.decode(state.encode());
-        assert.strictEqual(decoded.entities.size, 5);
+        encodeMultiple(encoder, state, [client]);
+        assert.strictEqual(client.state.entities.size, 5);
     });
 
-    it("broadcast: an element sent under two keys keeps updating after one key is deleted", () => {
+    it("an element sent under two keys keeps updating after one key is deleted", () => {
         const Entity = schema({ x: t.number() }, "Entity");
         const State = schema({ entities: t.map(Entity).stream() }, "State");
 
         const state: SchemaType<typeof State> = new State();
-        getEncoder(state);
-        const decoded: SchemaType<typeof State> = new State();
-        decoded.decode(state.encodeAll());
+        const encoder = getEncoder(state);
+        const client = createClientWithView(state);
+        client.view.subscribe(state.entities);
 
         const e: SchemaType<typeof Entity> = new Entity();
         e.x = 1;
         state.entities.set("a", e);
         state.entities.set("b", e);
-        decoded.decode(state.encode());
+        encodeMultiple(encoder, state, [client]);
+        assert.deepStrictEqual(Array.from(client.state.entities.keys()).sort(), ["a", "b"]);
+        assert.strictEqual(client.state.entities.get("a"), client.state.entities.get("b"));
 
         state.entities.delete("b"); // the key sent last
-        decoded.decode(state.encode());
+        encodeMultiple(encoder, state, [client]);
 
         e.x = 2;
-        decoded.decode(state.encode());
-        assert.strictEqual(decoded.entities.get("a")!.x, 2);
+        encodeMultiple(encoder, state, [client]);
+        assert.strictEqual(client.state.entities.get("a")!.x, 2);
     });
 
     it("priority sort per StateView", () => {
@@ -98,8 +100,8 @@ describe("Streamable MapSchema (t.map(X).stream())", () => {
         state.entities.maxPerTick = 1;
         const encoder = getEncoder(state);
 
-        const decoded: SchemaType<typeof State> = new State();
-        decoded.decode(state.encodeAll());
+        const client = createClientWithView(state);
+        client.view.subscribe(state.entities);
 
         const e1: SchemaType<typeof Entity> = new Entity();
         e1.id = 1;
@@ -112,15 +114,15 @@ describe("Streamable MapSchema (t.map(X).stream())", () => {
         // e2 was pending but never emitted — silent drop.
         state.entities.delete("e2");
 
-        decoded.decode(state.encode());
-        decoded.decode(state.encode());
-        assert.strictEqual(decoded.entities.size, 1);
-        assert.strictEqual(decoded.entities.get("e1")?.id, 1);
+        encodeMultiple(encoder, state, [client]);
+        encodeMultiple(encoder, state, [client]);
+        assert.strictEqual(client.state.entities.size, 1);
+        assert.strictEqual(client.state.entities.get("e1")?.id, 1);
 
         // Now remove e1 after it was emitted → DELETE on the wire next tick.
         state.entities.delete("e1");
-        decoded.decode(state.encode());
-        assert.strictEqual(decoded.entities.size, 0);
+        encodeMultiple(encoder, state, [client]);
+        assert.strictEqual(client.state.entities.size, 0);
     });
 
     it("late-joining view explicitly subscribes to existing entries", () => {
@@ -131,17 +133,13 @@ describe("Streamable MapSchema (t.map(X).stream())", () => {
         state.entities.maxPerTick = 2;
         const encoder = getEncoder(state);
 
-        // Stream was populated in view mode (placeholder view keeps
-        // `activeViews.size > 0` so stream.set doesn't seed broadcast).
-        const placeholder = new StateView();
-        placeholder.add(state);
+        // Populated, and through a tick, before the client exists.
         for (let i = 0; i < 4; i++) {
             const e: SchemaType<typeof Entity> = new Entity();
             e.id = i;
             state.entities.set(`e${i}`, e);
         }
         encoder.discardChanges();
-        placeholder.dispose();
 
         const client = createClientWithView(state);
         client.view.add(state);
@@ -153,6 +151,77 @@ describe("Streamable MapSchema (t.map(X).stream())", () => {
 
         encodeMultiple(encoder, state, [client]);
         assert.strictEqual(client.state.entities.size, 4);
+    });
+
+    describe("map operations reach a subscribed view", () => {
+        const Entity = schema({ id: t.number() }, "StreamMapOpEntity");
+        const State = schema({ entities: t.map(Entity).stream() }, "StreamMapOpState");
+        const mk = (id: number): SchemaType<typeof Entity> => new Entity().assign({ id });
+        const ids = (client: any) => Array.from(client.state.entities.entries() as Iterable<[string, any]>)
+            .map(([key, e]) => `${key}:${e.id}`).sort();
+
+        it("set() on an existing key replaces the value", () => {
+            const state: SchemaType<typeof State> = new State();
+            const encoder = getEncoder(state);
+            const client = createClientWithView(state);
+            client.view.subscribe(state.entities);
+
+            state.entities.set("k", mk(1));
+            encodeMultiple(encoder, state, [client]);
+            assert.deepStrictEqual(ids(client), ["k:1"]);
+
+            const next = mk(2);
+            state.entities.set("k", next);
+            encodeMultiple(encoder, state, [client]);
+            assert.deepStrictEqual(ids(client), ["k:2"]);
+
+            next.id = 3;
+            encodeMultiple(encoder, state, [client]);
+            assert.deepStrictEqual(ids(client), ["k:3"]);
+        });
+
+        it("clear() empties it, and entries set afterwards arrive", () => {
+            const state: SchemaType<typeof State> = new State();
+            const encoder = getEncoder(state);
+            const client = createClientWithView(state);
+            client.view.subscribe(state.entities);
+
+            state.entities.set("a", mk(1));
+            state.entities.set("b", mk(2));
+            encodeMultiple(encoder, state, [client]);
+            assert.deepStrictEqual(ids(client), ["a:1", "b:2"]);
+
+            state.entities.clear();
+            encodeMultiple(encoder, state, [client]);
+            assert.deepStrictEqual(ids(client), []);
+
+            state.entities.set("c", mk(3));
+            encodeMultiple(encoder, state, [client]);
+            assert.deepStrictEqual(ids(client), ["c:3"]);
+        });
+
+        it("delete() of an entry one view holds and another is still owed", () => {
+            const state: SchemaType<typeof State> = new State();
+            state.entities.maxPerTick = 1;
+            const encoder = getEncoder(state);
+            state.entities.set("a", mk(0));
+            state.entities.set("b", mk(1));
+
+            const holds = createClientWithView(state);
+            holds.view.subscribe(state.entities, (e) => e.id);    // sent "b" first
+            const owed = createClientWithView(state);
+            owed.view.subscribe(state.entities, (e) => -e.id);    // sent "a" first
+
+            encodeMultiple(encoder, state, [holds, owed]);
+            assert.deepStrictEqual(ids(holds), ["b:1"]);
+            assert.deepStrictEqual(ids(owed), ["a:0"]);
+
+            state.entities.delete("b");
+            encodeMultiple(encoder, state, [holds, owed]);
+            encodeMultiple(encoder, state, [holds, owed]);
+            assert.deepStrictEqual(ids(holds), ["a:0"]);
+            assert.deepStrictEqual(ids(owed), ["a:0"]);
+        });
     });
 
 });

@@ -188,35 +188,6 @@ describe("Encoder hand-over", () => {
             for (let i = 0; i < 4; i++) { encodeMultiple(encoder, state, [client]); }
             assert.strictEqual(client.state.enemies.size, 3);
         });
-
-        it("broadcast: a client of the new Encoder ends up like a late joiner", () => {
-            function sentOneOfThree() {
-                const state = new StreamState();
-                state.enemies.maxPerTick = 1;
-                const encoder = new Encoder(state);
-                for (let i = 0; i < 3; i++) { state.enemies.add(new Enemy().assign({ hp: i })); }
-                encoder.encode();
-                encoder.discardChanges();
-                return { state, encoder };
-            }
-            function join(state: any, encoder: Encoder) {
-                const decoder = Reflection.decode<any>(Reflection.encode(encoder));
-                decoder.decode(encoder.encodeAll());
-                encoder.discardChanges();
-                state.enemies.add(new Enemy().assign({ hp: 9 }));
-                for (let i = 0; i < 6; i++) {
-                    decoder.decode(encoder.encode());
-                    encoder.discardChanges();
-                }
-                return Array.from(decoder.state.enemies.values()).map((e: any) => e.hp).sort();
-            }
-
-            const single = sentOneOfThree();
-            const lateJoiner = join(single.state, single.encoder);
-
-            const handedOver = sentOneOfThree();
-            assert.deepStrictEqual(join(handedOver.state, new Encoder(handedOver.state)), lateJoiner);
-        });
     });
 
 });

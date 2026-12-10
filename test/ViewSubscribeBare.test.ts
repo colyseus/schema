@@ -115,18 +115,14 @@ describe("stream backlog on idle ticks", () => {
         assert.strictEqual(encoder.hasChanges, false);
     });
 
-    it("Encoder#hasChanges stays true until the broadcast backlog drains", () => {
+    it("without a view there is no backlog: nobody is owed the stream's elements", () => {
         const state = new State();
         state.enemies.maxPerTick = 1;
         const encoder = new Encoder(state);
         for (let i = 0; i < 3; i++) state.enemies.add(new Enemy().assign({ hp: i }));
 
-        let ticks = 0;
-        while (encoder.hasChanges) {
-            encoder.encode();
-            encoder.discardChanges();
-            ticks++;
-        }
-        assert.strictEqual(ticks, 3);
+        encoder.encode();
+        encoder.discardChanges();
+        assert.strictEqual(encoder.hasChanges, false);
     });
 });

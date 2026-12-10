@@ -3,7 +3,6 @@ import type { Iterator } from "../encoding/decode.js";
 import { encode, float32, float64, int8, int16, int32, int64, uint64 } from "../encoding/encode.js";
 import { uvarint, writeMask64, writeStoredNumber, writeString, endChunk } from "../encoding/varint.js";
 import { $elements, $childType, $getByIndex, $keyType } from "../types/symbols.js";
-import { Metadata } from "../Metadata.js";
 import { isQuantizedType, makeQuantizedEncoder, quantize, type QuantizeDescriptor } from "../types/quantize.js";
 import { HAS_OPS, IS_FILTERED, type ChangeTree, refTreeOf, refIdOf, viewTreeOf } from "./ChangeTree.js";
 import { ACCESS_DIRECT, ACCESS_NUMBER, ACCESS_SLOT, NUM_DYNAMIC, NUM_FLOAT32, NUM_FLOAT64, NUM_INT8, NUM_INT16, NUM_INT32, NUM_INT64, NUM_QUANTIZED, NUM_UINT64, fieldOf, hasNumber, type EncodeDescriptor } from "./EncodeDescriptor.js";
@@ -18,8 +17,6 @@ import { isEdgeLive } from "./changeTree/parentChain.js";
 export const MODE_SNAPSHOT = 0;
 export const MODE_PATCH = 1;
 export const MODE_DRAIN = 2;
-/** Stream broadcast pass: element bodies inline from the live structure, `@unreliable` fields excluded. */
-export const MODE_STREAM = 3;
 
 // module constants keep the hot path off the enum object
 const OP_ADD = OPERATION.ADD;
@@ -235,7 +232,7 @@ function childFrame(parent: Frame, child: ChangeTree): Frame {
 // The chunk open/close pair keeps its 1–2 byte refId and < 128 length cases
 // inline and the rest out of line, so the patch loop fits V8's cumulative
 // inlining budget (a cold call site costs no budget until it runs).
-export function openChunk(f: Frame): void {
+function openChunk(f: Frame): void {
     writeChunkHeader(f, f.tree.refId); // refId read only when a chunk actually opens
     f.lenPos = f.it.offset++;            // reserve the length byte
 }
@@ -325,12 +322,11 @@ export function runContinues(first: ChangeTree, next: ChangeTree): boolean {
         && next.dirtyHigh === 0;
 }
 
-/** Open a run for `first` (frame already entered): header, length byte, typeId, mask, member count. */
-export function openRun(f: Frame, first: ChangeTree, extra: number): void {
+/** Open a run for `first` (frame already entered): header, length byte, typeId (its class's, in this context), mask, member count. */
+export function openRun(f: Frame, first: ChangeTree, extra: number, typeId: number): void {
     writeChunkHeader(f, first.refId);
     f.lenPos = f.it.offset++;
-    const typeId = f.context.getTypeId(first.ref.constructor);
-    uvarint(f.buffer, typeId!, f.it);
+    uvarint(f.buffer, typeId, f.it);
     writeMask64(f.buffer, first.dirtyLow, 0, f.it);
     uvarint(f.buffer, extra, f.it);
     writeRunValues(f, first, first.dirtyLow);
@@ -412,10 +408,9 @@ function writeValueOf(desc: EncodeDescriptor, index: number, buffer: Uint8Array,
     else (encode as any)[desc.types[index]]?.(buffer, value, it);
 }
 
-/** Schema field gate: filter class of the field, then the class filter; the stream pass drops `@unreliable`. */
+/** Schema field gate: filter class of the field, then the class filter. */
 function schemaFieldPasses(f: Frame, index: number): boolean {
     if (index < 32 ? (f.emitMask & (1 << index)) === 0 : wideFieldFiltered(f, index) !== f.emitFiltered) return false;
-    if (f.mode === MODE_STREAM && fieldIsUnreliable(f, index)) return false;
     return f.filter === undefined || classFilterPasses(f, index);
 }
 
@@ -427,13 +422,6 @@ function classFilterPasses(f: Frame, index: number): boolean {
 /** Fields past the bitmask (index ≥ 32); out of line so it costs inlining budget only where such classes exist. */
 function wideFieldFiltered(f: Frame, index: number): boolean {
     return f.treeIsFiltered || f.desc.tags[index] !== undefined;
-}
-
-function fieldIsUnreliable(f: Frame, index: number): boolean {
-    const desc = f.desc;
-    if (!desc.hasAnyUnreliable) return false;
-    if (index < 32) return (desc.unreliableBitmask & (1 << index)) !== 0;
-    return Metadata.hasUnreliableAtIndex(desc.metadata, index);
 }
 
 // ── recorder walk ────────────────────────────────────────────────────────
@@ -789,7 +777,7 @@ function writeSchemaRef(f: Frame, index: number, value: any, op: OPERATION): voi
  * DELETE_AND_ADD goes out as ADD — the decoder derives the replacement
  * from the slot being occupied.
  */
-export function emitKeyedOp(f: Frame, index: number, op: OPERATION): void {
+function emitKeyedOp(f: Frame, index: number, op: OPERATION): void {
     const buffer = f.buffer;
     const it = f.it;
     uvarint(buffer, index * 4 + KEYED_OP_CODE[op >>> 6], it);
@@ -911,10 +899,6 @@ function canInline(f: Frame, child: ChangeTree): number {
 
         case MODE_PATCH:
             return patchRule(f, child) ? BODY_RECORDER_B : NO_BODY;
-
-        case MODE_STREAM:
-            // broadcast stream element: its full live state rides inline
-            return (stamp === f.genB || child.isFiltered !== f.emitFiltered) ? NO_BODY : BODY_LIVE_B;
 
         default: { // MODE_DRAIN
             if (stamp === f.genA || stamp === f.genB) return NO_BODY;
@@ -1083,10 +1067,10 @@ function setLow(f: Frame, low: number): number {
 /** The fields of `low` (below 32) that pass this pass's gate — `emitMask` alone, for most classes and passes. */
 function gateLow(f: Frame, low: number): number {
     low = (low & f.emitMask) >>> 0;
-    return (f.filter === undefined && f.mode !== MODE_STREAM) ? low : gateLowEach(f, low);
+    return f.filter === undefined ? low : gateLowEach(f, low);
 }
 
-/** {@link gateLow} for the passes that ask about each field: a class with its own filter, the stream pass. */
+/** {@link gateLow} for a class with its own filter, which is asked about each field. */
 function gateLowEach(f: Frame, low: number): number {
     for (let rest = low; rest !== 0; rest &= rest - 1) {
         const bit = rest & -rest;

@@ -186,8 +186,9 @@ export class FieldBuilder<
 
     /**
      * Opt a collection field into priority-batched streaming delivery —
-     * ADDs drain at most `maxPerTick` per tick per view (or per broadcast
-     * tick without a view). Applies to `t.map(X)` / `t.set(X)` /
+     * ADDs drain at most `maxPerTick` per tick per view. Entries reach a
+     * client only through its `StateView` (`view.subscribe(collection)` or
+     * `view.add(entry)`). Applies to `t.map(X)` / `t.set(X)` /
      * `t.collection(X)`. Redundant on `t.stream(X)` (the factory already
      * sets this flag).
      *
@@ -210,8 +211,7 @@ export class FieldBuilder<
     /**
      * Attach a priority callback for per-view `encodeView` delivery. The
      * callback receives the client's StateView and the candidate element;
-     * higher return values emit first. Does nothing in broadcast mode
-     * (shared `encode()` drains FIFO). Only meaningful on stream fields.
+     * higher return values emit first. Only meaningful on stream fields.
      *
      * `StateView` carries no position of its own — attach whatever the
      * callback needs to sort by (`view` is loosely typed for this).

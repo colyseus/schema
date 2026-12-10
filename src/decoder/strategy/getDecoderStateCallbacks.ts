@@ -9,7 +9,6 @@ import { Schema } from "../../Schema.js";
 import { $dispatchedGen, $listenedOnly, $onChange, $onRemove } from "../../types/symbols.js";
 import type { CollectionCallbacks, SchemaCallbacks } from "../ReferenceTracker.js";
 import type { DefinitionType } from "../../annotations.js";
-import type { CollectionSchema } from "../../types/custom/CollectionSchema.js";
 
 //
 // Discussion: https://github.com/colyseus/schema/issues/155
@@ -108,6 +107,19 @@ type CallContext = {
     instance?: any,
     parentInstance?: any,
     onInstanceAvailable?: OnInstanceAvailableCallback,
+}
+
+/**
+ * The items a collection already holds, to a newly registered `onAdd`
+ * handler. An array goes by index: `forEach` would put a closure between
+ * the loop and the handler, one more call per item.
+ */
+export function callWithExistingItems(collection: any, handler: (value: any, key: any) => void): void {
+    if (Array.isArray(collection)) {
+        for (let i = 0, len = collection.length; i < len; i++) handler(collection[i], i);
+    } else {
+        collection.forEach((value: any, key: any) => handler(value, key));
+    }
 }
 
 /**
@@ -326,8 +338,9 @@ export function getDecoderStateCallbacks<T extends Schema>(decoder: Decoder<T>):
                         refIdOf(context.instance),
                         OPERATION.REPLACE,
                         () => {
-                            properties.forEach((prop) =>
-                                targetObject[prop] = valueIfSet(context.instance, prop))
+                            for (let i = 0; i < properties.length; i++) {
+                                targetObject[properties[i]] = valueIfSet(context.instance, properties[i]);
+                            }
                         }
                     );
                 }
@@ -380,7 +393,7 @@ export function getDecoderStateCallbacks<T extends Schema>(decoder: Decoder<T>):
             const onAdd = function (ref: Ref, callback: (value: any, key: any) => void, immediate: boolean) {
                 // Trigger callback on existing items
                 if (immediate) {
-                    (ref as CollectionSchema).forEach((v, k) => callback(v, k));
+                    callWithExistingItems(ref, callback);
                 }
 
                 return $root.addCallback(refIdOf(ref), OPERATION.ADD, (value: any, key: any) => {

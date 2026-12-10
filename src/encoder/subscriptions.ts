@@ -4,9 +4,8 @@
  * one-shot snapshot. Covers every collection type:
  *
  * - `ArraySchema` / `MapSchema` / `SetSchema` / `CollectionSchema`: new
- *   children are force-shipped immediately via `view._addImmediate(child)`.
- *   Subsequent field mutations on those children emit via the normal
- *   view pass (the children are now visible).
+ *   children are made visible to the view, and the tick's view pass
+ *   sends them with the collection's own ADD.
  * - `StreamSchema` (or a `.stream()` map/set): new positions are
  *   enqueued into `_pendingByView` so the encoder's priority pass
  *   drains them respecting `maxPerTick`.
@@ -18,12 +17,12 @@
 import { refTreeOf, type ChangeTree, type Ref } from "./ChangeTree.js";
 import type { Root, Streamable } from "./Root.js";
 import { streamEnqueueForView } from "./streaming.js";
-import { } from "../types/symbols.js";
 
 /**
  * Walk the `subscribedViews` bitmap of `parentTree` and propagate a new
  * child attachment to every subscribed view. Streams route through the
- * priority/pending queue; all other collections force-ship immediately.
+ * priority/pending queue; in all other collections the child becomes
+ * visible to the view.
  */
 export function propagateNewChildToSubscribers(
     parentTree: ChangeTree,

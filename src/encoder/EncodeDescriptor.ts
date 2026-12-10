@@ -140,6 +140,12 @@ export type FieldAccessor = PropertyDescriptor & { numberField?: boolean, tracke
 export interface EncodeDescriptor {
     /** The class this describes (`descriptorOf`'s own-descriptor check). */
     ctor: Function;
+    /**
+     * Encoder scratch, -1 between passes: the first of this class's open
+     * same-shape-run buckets in the pass that is running (`Encoder`'s
+     * `RunBuckets`).
+     */
+    runHead: number;
     filter: ((ref: any, index: number, view?: StateView) => boolean) | undefined;
     metadata: any;
     isSchema: boolean;
@@ -508,6 +514,7 @@ function buildDescriptor(ctor: any): EncodeDescriptor {
     const refTypeBitmask = indexesToBitmask(refIndexes);
     const desc: EncodeDescriptor = {
         ctor,
+        runHead: -1,
         filter,
         metadata,
         isSchema,

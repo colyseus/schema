@@ -40,7 +40,8 @@ op grammar applies is decided by the kind of the structure the refId names
 
 The refId rides as a delta from the previous chunk of the same slice (a
 shared encode, or one client's view slice): dirty structures are emitted
-mostly in change order, which mostly follows allocation order, so the delta stays a
+mostly in change order — within a same-shape run too, whose members keep
+it — which mostly follows allocation order, so the delta stays a
 single byte long after absolute refIds have grown past 127 (deltas of −16…+31
 fit one byte; a 5000-entity 100 %-patch saves ~3.6 %, a 50-chunk owner-only
 view slice ~19 %). The low bit tells the two forms apart, so the first chunk
@@ -297,10 +298,11 @@ views into the shared buffer; a transport sends both (or `Encoder.concat`).
   unchanged);
   `clear` drops the pending log. Entries a mid-tick snapshot already
   delivered are never rewritten (`snapRev` watermark).
-- **Streams** (`t.stream()`, `.stream()` collections): broadcast mode
-  emits up to `maxPerTick` ADDs per stream after the main loop with the
-  element's live body inline (`@unreliable` fields excluded); view mode
-  drains per-view pending through `view.changes`.
+- **Streams** (`t.stream()`, `.stream()` collections): never in the shared
+  slice or in `encodeAll`. A view pass first moves up to `maxPerTick`
+  entries per stream from that view's backlog into `view.changes`, then
+  drains them like any other newly visible instance. A view's full sync
+  carries the entries the view was already sent.
 - The **unreliable channel** (`encodeUnreliable`) emits Schema field ops
   only, same grammar, no bodies.
 

@@ -8,7 +8,7 @@
  */
 import * as assert from "assert";
 import { schema, t, StateView, SchemaType } from "../src";
-import { createClientWithView, encodeMultiple, getEncoder } from "./Schema";
+import { createClientWithView, createInstanceFromReflection, encodeMultiple, getEncoder } from "./Schema";
 
 // ─── "At a glance" — the published schema, verbatim ─────────────────────
 const Player = schema({ x: t.number(), y: t.number() }, "Player");
@@ -167,20 +167,22 @@ describe("docs /state/streaming", () => {
 
                 const state: SchemaType<typeof State> = new State();
                 state.pickups.maxPerTick = 2;
+                const encoder = getEncoder(state);
 
-                const decoded: SchemaType<typeof State> = new State();
-                decoded.decode(state.encodeAll());
+                const client = createClientWithView(state);
+                client.view.subscribe(state.pickups);
 
                 for (let i = 0; i < 5; i++) {
                     state.pickups.set(`p${i}`, new Pickup().assign({ kind: `k${i}` }));
                 }
 
-                decoded.decode(state.encode());
-                assert.strictEqual(decoded.pickups.size, 2);
-                decoded.decode(state.encode());
-                assert.strictEqual(decoded.pickups.size, 4);
-                decoded.decode(state.encode());
-                assert.strictEqual(decoded.pickups.size, 5);
+                encodeMultiple(encoder, state, [client]);
+                assert.strictEqual(client.state.pickups.size, 2);
+                encodeMultiple(encoder, state, [client]);
+                assert.strictEqual(client.state.pickups.size, 4);
+                encodeMultiple(encoder, state, [client]);
+                assert.strictEqual(client.state.pickups.size, 5);
+                assert.strictEqual(client.state.pickups.get("p3")!.kind, "k3");
             });
 
             it("t.array(X).stream() throws at definition time", () => {
@@ -228,7 +230,7 @@ describe("docs /state/streaming", () => {
     });
 
     describe("Getting entries to clients", () => {
-        it("entries added AFTER a view exists need the subscription", () => {
+        it("entries added after a view exists need the subscription", () => {
             const state: MyStateT = new MyState();
             state.enemies.maxPerTick = 8;
             const encoder = getEncoder(state);
@@ -244,19 +246,33 @@ describe("docs /state/streaming", () => {
             assert.strictEqual(client.state.enemies.length, 0);
         });
 
-        it("entries added BEFORE any view exists still broadcast to everyone", () => {
-            // `onCreate` runs before anyone joins, so those additions land in
-            // the broadcast backlog and reach every client regardless of
-            // subscription — the reason an unsubscribed room looks like it
-            // works, then silently stops delivering.
+        it("so do entries added before any view exists", () => {
+            // `onCreate` runs before anyone joins. Those additions are owed
+            // to nobody: a client gets them when its view subscribes.
             const { state, encoder } = scenario(8);
 
             const client: any = createClientWithView(state);
             client.view.add(state);   // never subscribes
 
+            for (let i = 0; i < 3; i++) encodeMultiple(encoder, state, [client]);
+            assert.strictEqual(client.state.enemies.length, 0);
+
+            client.view.subscribe(state.enemies);
             encodeMultiple(encoder, state, [client]);
-            assert.strictEqual(client.state.enemies.length, 12,
-                "the whole pre-join backlog, not capped by maxPerTick");
+            assert.strictEqual(client.state.enemies.length, 8, "from then on, at maxPerTick");
+        });
+
+        it("a client without a view receives none of them", () => {
+            const { state, encoder } = scenario(8);
+
+            const decoded: any = createInstanceFromReflection(state);
+            decoded.decode(encoder.encodeAll());
+            for (let i = 0; i < 3; i++) {
+                decoded.decode(encoder.encode());
+                encoder.discardChanges();
+            }
+            assert.strictEqual(decoded.players.size, 2, "the rest of the state arrives");
+            assert.strictEqual(decoded.enemies.length, 0);
         });
 
         it("subscription order doesn't matter — existing entries arrive too", () => {
@@ -394,29 +410,6 @@ describe("docs /state/streaming", () => {
                 assert.deepStrictEqual(xs(usingField), [80, 90, 100, 110]);
                 assert.deepStrictEqual(xs(usingOverride), [0, 10, 20, 30]);
             });
-        });
-
-        it("broadcast mode drains in insertion order, ignoring priority", () => {
-            const State = schema({
-                enemies: t.stream(Enemy).priority((_v: any, e: any) => -e.x),
-            }, "BroadcastState");
-
-            const state: any = new State();
-            state.enemies.maxPerTick = 4;
-
-            const decoded: any = new State();
-            decoded.decode(state.encodeAll());
-
-            for (const x of [900, 10, 800, 20, 700, 30, 600, 40]) {
-                state.enemies.add(new Enemy().assign({ x, y: 0 }));
-            }
-
-            decoded.decode(state.encode());
-            assert.deepStrictEqual(
-                decoded.enemies.toArray().map((e: EnemyT) => e.x),
-                [900, 10, 800, 20],
-                "insertion order — no StateView, so no per-client ordering",
-            );
         });
     });
 });

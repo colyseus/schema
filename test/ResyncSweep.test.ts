@@ -5,7 +5,7 @@ import { $refId } from "../src/types/symbols";
 import {
     getEncoder, getDecoder, createInstanceFromReflection,
     assertRefIdCounts, assertNoOrphanRefs,
-    createClientWithView, type ClientWithState,
+    createClientWithView, encodeMultiple, joinSlices, type ClientWithState,
 } from "./Schema";
 
 class Item extends Schema {
@@ -211,24 +211,82 @@ describe("Resync sweep (decodeResync)", () => {
         assert.deepStrictEqual(client.toJSON(), state.toJSON());
     });
 
-    it("retains StreamSchema entries (streams are not part of full-sync)", () => {
+    describe("StreamSchema (a view's full sync carries what the view was sent)", () => {
         class StreamState extends Schema {
             @type({ stream: Entity }) feed = new StreamSchema<Entity>();
         }
-        const state = new StreamState();
-        getEncoder(state);
-        state.feed.add(mkEntity("first"));
-        state.feed.add(mkEntity("second"));
+        const feedNames = (client: ClientWithState<StreamState>) => client.state.feed.toArray().map((e) => e.name);
 
-        const client = createInstanceFromReflection(state);
-        client.decode(getEncoder(state).encodeAll());
-        client.decode(state.encode()); // entries arrive via trickle, not full-sync
-        assert.strictEqual(client.feed.length, 2);
+        /** A subscribed client that has been sent the first two of `first`, `second`, `third`. */
+        function midTrickle() {
+            const state = new StreamState();
+            state.feed.maxPerTick = 2;
+            const encoder = getEncoder(state);
+            const entities = ["first", "second", "third"].map((name) => mkEntity(name));
+            entities.forEach((e) => state.feed.add(e));
 
-        const warnings = captureWarnings(() => resync(state as any, client as any));
+            const client = createClientWithView(state);
+            client.view.subscribe(state.feed);
+            encodeMultiple(encoder, state, [client]);
+            assert.deepStrictEqual(feedNames(client), ["first", "second"]);
+            return { state, encoder, client, entities };
+        }
 
-        assert.strictEqual(client.feed.length, 2, "trickled entries must survive a resync");
-        assert.deepStrictEqual(warnings, []);
+        /** rejoin flow for a client with a view. */
+        function resyncView(encoder: ReturnType<typeof getEncoder>, client: ClientWithState<StreamState>, view = client.view) {
+            const it = { offset: 0 };
+            encoder.encodeAll(it);
+            client.decoder.decodeResync(joinSlices(encoder.encodeAllView(view, it.offset, it)));
+        }
+
+        it("keeps the entries the view was sent, and the backlog goes on draining", () => {
+            const { state, encoder, client } = midTrickle();
+            const survivor = client.state.feed.toArray()[0];
+
+            const warnings = captureWarnings(() => resyncView(encoder, client));
+            assert.deepStrictEqual(feedNames(client), ["first", "second"]);
+            assert.strictEqual(client.state.feed.toArray()[0], survivor, "same instance");
+            assert.deepStrictEqual(warnings, []);
+
+            encodeMultiple(encoder, state, [client]);
+            assert.deepStrictEqual(feedNames(client), ["first", "second", "third"]);
+        });
+
+        it("removes an entry that was removed while off the wire, once", () => {
+            const { state, encoder, client, entities } = midTrickle();
+            let removals = 0;
+            Callbacks.get(client.decoder).onRemove("feed", () => removals++);
+
+            // offline: `first` is removed; the view's patch is never delivered
+            state.feed.remove(entities[0]);
+            encoder.encode();
+            encoder.discardChanges();
+
+            const warnings = captureWarnings(() => {
+                resyncView(encoder, client);
+                assert.deepStrictEqual(feedNames(client), ["second"]);
+                // the DELETE still queued for the view arrives with its next patch
+                encodeMultiple(encoder, state, [client]);
+            });
+            assert.deepStrictEqual(feedNames(client), ["second", "third"]);
+            assert.strictEqual(removals, 1, "onRemove must not re-fire");
+            assert.deepStrictEqual(warnings, []);
+        });
+
+        it("under a new view, starts over from that view's backlog", () => {
+            const { state, encoder, client, entities } = midTrickle();
+            state.feed.remove(entities[0]);
+
+            const next = new StateView();
+            next.subscribe(state.feed);
+            const rejoined: ClientWithState<StreamState> = { ...client, view: next };
+
+            resyncView(encoder, rejoined);
+            assert.deepStrictEqual(feedNames(rejoined), [], "the new view was sent nothing yet");
+
+            encodeMultiple(encoder, state, [rejoined]);
+            assert.deepStrictEqual(feedNames(rejoined), ["second", "third"]);
+        });
     });
 
     it("keeps survivor identity, does not re-fire onAdd, and keeps listen() wired", () => {

@@ -145,7 +145,7 @@ export function checkInheritedFlags(tree: ChangeTree, parent: Ref, parentIndex: 
     tree.isFiltered = newFiltered;
 
     // Flag collection trees attached to a `.stream()` field so the encoder
-    // routes their emission through the priority/broadcast pass. Applies
+    // routes their emission through the priority pass. Applies
     // when the tree IS the collection (not the collection's parent
     // structure walk above). `parentIsCollection` was true at entry iff
     // `tree.ref` is a child-of-collection (e.g. stream element) — we only
@@ -153,7 +153,7 @@ export function checkInheritedFlags(tree: ChangeTree, parent: Ref, parentIndex: 
     if (fieldHasStream && !parentIsCollection) {
         tree.isStreamCollection = true;
         // Allocate the lazy `_stream` slot once, here — so downstream
-        // helpers (`streamRouteAdd`, `_emitStreamPriority`, …) never need
+        // helpers (`streamRouteRemove`, `_emitStreamPriority`, …) never need
         // a null-check. `_stream` was always declared on the class at
         // `undefined`, so this is a value write, not a shape transition.
         const state = ensureStreamState(tree.ref as unknown as Streamable);
@@ -165,8 +165,8 @@ export function checkInheritedFlags(tree: ChangeTree, parent: Ref, parentIndex: 
             const declared = Metadata.getStreamPriority(parentMetadata, parentIndex);
             if (declared !== undefined) state.priority = declared;
         }
-        // Auto-register with `root.streamTrees` so the encoder's priority /
-        // broadcast pass picks it up. Covers both `StreamSchema` and any
+        // Auto-register with `root.streamTrees` so the encoder's priority
+        // pass picks it up. Covers both `StreamSchema` and any
         // `.stream()`-opted collection (e.g. `MapSchema.stream()`).
         tree.root?.registerStream(tree.ref as any);
     }

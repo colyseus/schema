@@ -228,7 +228,7 @@ describe("same-shape runs", () => {
         assert.deepStrictEqual(client.toJSON(), state.toJSON());
     });
 
-    it("stops looking for more of a shape past the peek window", () => {
+    it("finds the rest of a shape however far it is in the queue", () => {
         const shapes = (between: number) => {
             const state = new State();
             populate(state, 2);
@@ -247,10 +247,54 @@ describe("same-shape runs", () => {
             return chunksOf(patch).map((c) => c.run);
         };
         assert.deepStrictEqual(shapes(4), [true, true], "the others, then e0 + e1");
-        assert.deepStrictEqual(shapes(40), [false, true, false], "e1 is out of sight: e0 keeps its own chunk");
+        assert.deepStrictEqual(shapes(40), [true, true], "forty others between them: still e0 + e1");
     });
 
-    it("gives each of several interleaved shapes its run, and the ones past the slots a chunk", () => {
+    it("leaves a small tick in change order: a tree alone in its shape keeps its chunk where it is", () => {
+        const state = new State();
+        populate(state, 2);
+        state.others.set("o", new Other().assign({ hp: 1 }));
+        const client = createInstanceFromReflection(state);
+        client.decode(state.encodeAll());
+        getEncoder(state).discardChanges();
+
+        const refId = (ref: any): number => ref[Symbol.for("$refId")];
+        state.entities.get("e0").x = 10;
+        state.others.get("o").hp = 2;
+        state.entities.get("e1").assign({ x: 11, y: 12 });
+        state.tick = 1;
+        const patch = getEncoder(state).encode().slice();
+        const chunks = chunksOf(patch);
+        assert.deepStrictEqual(chunks.map((c) => c.run), [false, false, false, false]);
+        assert.deepStrictEqual(chunks.map((c) => c.refId),
+            [state.entities.get("e0"), state.others.get("o"), state.entities.get("e1"), state].map(refId));
+
+        client.decode(patch);
+        getEncoder(state).discardChanges();
+        assert.deepStrictEqual(client.toJSON(), state.toJSON());
+    });
+
+    it("writes a long block where it is, and the rest of its shape as a run of its own", () => {
+        const state = new State();
+        populate(state, 22);
+        state.others.set("o", new Other().assign({ hp: 1 }));
+        const client = createInstanceFromReflection(state);
+        client.decode(state.encodeAll());
+        getEncoder(state).discardChanges();
+
+        for (let i = 0; i < 20; i++) state.entities.get(`e${i}`).x += 0.5;
+        state.others.get("o").hp = 2;
+        state.entities.get("e20").x += 0.5;
+        state.entities.get("e21").x += 0.5;
+        const patch = getEncoder(state).encode().slice();
+        assert.deepStrictEqual(chunksOf(patch).map((c) => c.run), [true, false, true]);
+
+        client.decode(patch);
+        getEncoder(state).discardChanges();
+        assert.deepStrictEqual(client.toJSON(), state.toJSON());
+    });
+
+    it("gives each of several interleaved shapes its run", () => {
         class A extends Schema { @type("number") v: number; }
         class B extends Schema { @type("number") v: number; }
         class C extends Schema { @type("number") v: number; }
@@ -292,12 +336,178 @@ describe("same-shape runs", () => {
 
         const patch = getEncoder(state).encode().slice();
         const runs = chunksOf(patch).map((c) => c.run);
-        assert.strictEqual(runs.filter((r) => r).length, 8, JSON.stringify(runs));
-        assert.strictEqual(runs.filter((r) => !r).length, 4, JSON.stringify(runs));
+        assert.strictEqual(runs.filter((r) => r).length, 10, JSON.stringify(runs));
+        assert.strictEqual(runs.filter((r) => !r).length, 0, JSON.stringify(runs));
 
         client.decode(patch);
         getEncoder(state).discardChanges();
         assert.deepStrictEqual(client.toJSON(), state.toJSON());
+    });
+
+    it("gives every class of a mixed list its run", () => {
+        // twelve classes taking turns in the queue: each shape comes back every twelfth tree
+        class Kind extends Schema {
+            @type("number") x: number;
+        }
+        const classes: Array<typeof Kind> = [];
+        for (let k = 0; k < 12; k++) {
+            class Sub extends Kind {
+                @type("number") y: number;
+            }
+            classes.push(Sub);
+        }
+        class Mixed extends Schema {
+            @type({ map: Kind }) all = new MapSchema<Kind>();
+        }
+        const state = new Mixed();
+        const list: any[] = [];
+        for (let i = 0; i < 60; i++) {
+            const item = new (classes[i % 12] as any)().assign({ x: i, y: i });
+            state.all.set(`i${i}`, item);
+            list.push(item);
+        }
+        const client = createInstanceFromReflection(state);
+        client.decode(state.encodeAll());
+        getEncoder(state).discardChanges();
+
+        list.forEach((item) => { item.x += 0.5; item.y -= 0.5; });
+        const patch = getEncoder(state).encode().slice();
+        assert.deepStrictEqual(chunksOf(patch).map((c) => c.run), new Array(12).fill(true));
+
+        client.decode(patch);
+        getEncoder(state).discardChanges();
+        assert.deepStrictEqual(client.toJSON(), state.toJSON());
+    });
+
+    it("keeps the field sets past a class's last bucket in chunks of their own", () => {
+        // 140 field sets of one class, two trees each: a pass gives a class 16 buckets
+        class Wide extends Schema {
+            @type("number") f0: number; @type("number") f1: number; @type("number") f2: number; @type("number") f3: number;
+            @type("number") f4: number; @type("number") f5: number; @type("number") f6: number; @type("number") f7: number;
+        }
+        class WState extends Schema {
+            @type({ map: Wide }) all = new MapSchema<Wide>();
+        }
+        const SHAPES = 140;
+        const state = new WState();
+        for (let i = 0; i < SHAPES * 2; i++) state.all.set(`w${i}`, new Wide().assign({ f0: i }));
+        const client = createInstanceFromReflection(state);
+        client.decode(state.encodeAll());
+        getEncoder(state).discardChanges();
+
+        for (let n = 0; n < 2; n++) {
+            for (let mask = 1; mask <= SHAPES; mask++) {
+                const wide: any = state.all.get(`w${(mask - 1) * 2 + n}`);
+                for (let bit = 0; bit < 8; bit++) if (mask & (1 << bit)) wide[`f${bit}`] = mask + n + 0.5;
+            }
+        }
+        const patch = getEncoder(state).encode().slice();
+        const runs = chunksOf(patch).map((c) => c.run);
+        assert.strictEqual(runs.filter((r) => r).length, 16);
+        assert.strictEqual(runs.filter((r) => !r).length, (SHAPES - 16) * 2);
+
+        client.decode(patch);
+        getEncoder(state).discardChanges();
+        assert.deepStrictEqual(client.toJSON(), state.toJSON());
+
+        // the next pass starts with an empty table
+        state.all.forEach((wide) => { wide.f0 += 1; });
+        const next = getEncoder(state).encode().slice();
+        assert.deepStrictEqual(chunksOf(next).map((c) => c.run), [true]);
+        client.decode(next);
+        getEncoder(state).discardChanges();
+        assert.deepStrictEqual(client.toJSON(), state.toJSON());
+    });
+
+    // A subclass that declares nothing is not in the context: it has no id a
+    // run could name, so its instances keep their chunks — wherever the run
+    // code meets them (adjacent, in a bucket, in a view pass).
+    it("leaves the instances of a subclass without an id in chunks of their own", () => {
+        class Bare extends Entity {}
+        class BState extends Schema {
+            @type({ map: Entity }) entities = new MapSchema<Entity>();
+            @view() @type({ map: Entity }) hidden = new MapSchema<Entity>();
+            @type({ map: Other }) others = new MapSchema<Other>();
+        }
+        const state = new BState();
+        const encoder = getEncoder(state);
+        const client = createClientWithView(state);
+        const warn = console.warn;
+        console.warn = () => {};
+        try {
+            for (let i = 0; i < 6; i++) state.entities.set(`b${i}`, new Bare().assign({ x: i, y: i, name: `b${i}` }));
+            for (let i = 0; i < 12; i++) state.others.set(`o${i}`, new Other().assign({ hp: i }));
+            for (let i = 0; i < 4; i++) {
+                const bare = new Bare().assign({ x: i, y: i, name: `h${i}` });
+                state.hidden.set(`h${i}`, bare);
+                client.view.add(bare);
+            }
+            encodeMultiple(encoder, state, [client]);
+        } finally {
+            console.warn = warn;
+        }
+
+        const bare = (i: number) => state.entities.get(`b${i}`);
+        bare(0).x = 10; bare(1).x = 11; bare(2).x = 12;      // adjacent, and more of them further on: a bucket
+        state.others.forEach((o) => { o.hp += 1; });
+        bare(3).x = 13;                                        // joins it
+        bare(4).y = 14; bare(5).y = 15;                        // adjacent, the last of the pass: where they are
+        state.hidden.forEach((h) => { h.x += 1; });            // the view pass: adjacent
+        const it = { offset: 0 };
+        encoder.encode(it);
+        const pair = encoder.encodeView(client.view, it.offset, it);
+        // the twelve others are the one run; every Bare has its chunk
+        assert.deepStrictEqual(chunksOf(pair[0]).map((c) => c.run).sort(), [false, false, false, false, false, false, true]);
+        assert.deepStrictEqual(chunksOf(pair[1]).map((c) => c.run), [false, false, false, false]);
+        client.state.decode([pair[0], pair[1]]);
+        encoder.discardChanges();
+
+        assert.deepStrictEqual(client.state.toJSON(), state.toJSON());
+    });
+
+    it("starts clean after a pass that threw half way", () => {
+        class Note extends Schema {
+            @type("number") x: number;
+            @type("string", { manual: true }) text: string;
+        }
+        class TState extends Schema {
+            @type({ map: Entity }) entities = new MapSchema<Entity>();
+            @type({ map: Other }) others = new MapSchema<Other>();
+            @type(Note) note = new Note();
+        }
+        /** The patch of one tick, after `failures` encodes of it that threw at the note. */
+        const patchAfter = (failures: number) => {
+            const state = new TState();
+            for (let i = 0; i < 4; i++) state.entities.set(`e${i}`, new Entity().assign({ x: i, y: i, name: `e${i}` }));
+            for (let i = 0; i < 12; i++) state.others.set(`o${i}`, new Other().assign({ hp: i }));
+            let failing = false;
+            Object.defineProperty(state.note, "text", {
+                get() { if (failing) throw new Error("no text"); return "text"; },
+            });
+            const client = createInstanceFromReflection(state);
+            client.decode(state.encodeAll());
+            getEncoder(state).discardChanges();
+
+            // two entities wait in their bucket, the others in theirs, when the note is reached
+            state.entities.get("e0").x = 10;
+            state.entities.get("e1").x = 11;
+            state.note.x = 1;
+            state.note.setDirty("text");
+            state.others.forEach((o) => { o.hp += 1; });
+            state.entities.get("e2").x = 12;
+
+            failing = true;
+            for (let k = 0; k < failures; k++) assert.throws(() => getEncoder(state).encode(), /no text/);
+            failing = false;
+            const patch = getEncoder(state).encode().slice();
+            client.decode(patch);
+            getEncoder(state).discardChanges();
+            assert.deepStrictEqual(client.toJSON(), state.toJSON());
+            return patch;
+        };
+        const clean = patchAfter(0);
+        assert.deepStrictEqual(chunksOf(clean).map((c) => c.run), [false, true, true]);
+        assert.deepStrictEqual(patchAfter(2), clean);
     });
 
     it("keeps a re-attached instance behind the op that re-introduces it", () => {
@@ -380,6 +590,50 @@ describe("same-shape runs", () => {
         assert.deepStrictEqual(Array.from(client.state.units.keys()), ["u1", "u3", "u4", "u6"]);
         for (const i of [1, 3, 4, 6]) {
             assert.deepStrictEqual(client.state.units.get(`u${i}`).toJSON(), units[i].toJSON());
+        }
+    });
+
+    it("gives each of many interleaved shapes its run inside a view slice", () => {
+        class Wide extends Schema {
+            @type("number") f0: number; @type("number") f1: number; @type("number") f2: number; @type("number") f3: number;
+        }
+        class VState extends Schema {
+            @view() @type({ map: Wide }) all = new MapSchema<Wide>();
+        }
+        const SHAPES = 12;
+        const state = new VState();
+        const encoder = getEncoder(state);
+        const client = createClientWithView(state);
+        const hidden = createClientWithView(state);
+        const list: Wide[] = [];
+        for (let i = 0; i < SHAPES * 2; i++) {
+            const wide = new Wide().assign({ f0: i });
+            state.all.set(`w${i}`, wide);
+            list.push(wide);
+            client.view.add(wide);
+        }
+        encodeMultiple(encoder, state, [client, hidden]);
+
+        // twelve field sets, two trees each: a shape comes back twelve trees later
+        for (let n = 0; n < 2; n++) {
+            for (let mask = 1; mask <= SHAPES; mask++) {
+                const wide: any = list[(mask - 1) * 2 + n];
+                for (let bit = 0; bit < 4; bit++) if (mask & (1 << bit)) wide[`f${bit}`] = mask + n + 0.5;
+            }
+        }
+        const it = { offset: 0 };
+        encoder.encode(it);
+        const shared = it.offset;
+        const pair = encoder.encodeView(client.view, shared, it);
+        const none = encoder.encodeView(hidden.view, shared, it);
+        assert.deepStrictEqual(chunksOf(pair[1]).map((c) => c.run), new Array(SHAPES).fill(true));
+        assert.strictEqual(none[1].byteLength, 0);
+        client.state.decode([pair[0], pair[1]]);
+        hidden.state.decode([none[0], none[1]]);
+        encoder.discardChanges();
+
+        for (let i = 0; i < list.length; i++) {
+            assert.deepStrictEqual(client.state.all.get(`w${i}`).toJSON(), list[i].toJSON());
         }
     });
 

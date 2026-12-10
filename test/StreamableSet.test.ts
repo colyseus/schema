@@ -8,7 +8,7 @@ import {
 
 describe("Streamable SetSchema (t.set(X).stream())", () => {
 
-    it("maxPerTick caps broadcast ADDs per shared tick", () => {
+    it("maxPerTick caps ADDs per tick for a subscribed view", () => {
         const Entity = schema({ id: t.number() }, "Entity");
         const State = schema({ entities: t.set(Entity).stream() }, "State");
 
@@ -16,8 +16,8 @@ describe("Streamable SetSchema (t.set(X).stream())", () => {
         state.entities.maxPerTick = 2;
         const encoder = getEncoder(state);
 
-        const decoded: SchemaType<typeof State> = new State();
-        decoded.decode(state.encodeAll());
+        const client = createClientWithView(state);
+        client.view.subscribe(state.entities);
 
         for (let i = 0; i < 5; i++) {
             const e: SchemaType<typeof Entity> = new Entity();
@@ -25,14 +25,14 @@ describe("Streamable SetSchema (t.set(X).stream())", () => {
             state.entities.add(e);
         }
 
-        decoded.decode(state.encode());
-        assert.strictEqual(decoded.entities.size, 2);
+        encodeMultiple(encoder, state, [client]);
+        assert.strictEqual(client.state.entities.size, 2);
 
-        decoded.decode(state.encode());
-        assert.strictEqual(decoded.entities.size, 4);
+        encodeMultiple(encoder, state, [client]);
+        assert.strictEqual(client.state.entities.size, 4);
 
-        decoded.decode(state.encode());
-        assert.strictEqual(decoded.entities.size, 5);
+        encodeMultiple(encoder, state, [client]);
+        assert.strictEqual(client.state.entities.size, 5);
     });
 
     it("priority sort per StateView", () => {
@@ -75,25 +75,25 @@ describe("Streamable SetSchema (t.set(X).stream())", () => {
         state.entities.maxPerTick = 1;
         const encoder = getEncoder(state);
 
-        const decoded: SchemaType<typeof State> = new State();
-        decoded.decode(state.encodeAll());
+        const client = createClientWithView(state);
+        client.view.subscribe(state.entities);
 
         const e1: SchemaType<typeof Entity> = new Entity(); e1.id = 1;
         const e2: SchemaType<typeof Entity> = new Entity(); e2.id = 2;
         state.entities.add(e1);
         state.entities.add(e2);
 
-        // e2 is in broadcast pending but never emitted — silent drop.
+        // e2 was pending but never emitted — silent drop.
         state.entities.delete(e2);
 
-        decoded.decode(state.encode());
-        decoded.decode(state.encode());
-        assert.strictEqual(decoded.entities.size, 1);
+        encodeMultiple(encoder, state, [client]);
+        encodeMultiple(encoder, state, [client]);
+        assert.strictEqual(client.state.entities.size, 1);
 
         // Now remove e1 after it was emitted → DELETE on the wire.
         state.entities.delete(e1);
-        decoded.decode(state.encode());
-        assert.strictEqual(decoded.entities.size, 0);
+        encodeMultiple(encoder, state, [client]);
+        assert.strictEqual(client.state.entities.size, 0);
     });
 
     it("subscribe bootstraps existing entries", () => {
@@ -104,17 +104,13 @@ describe("Streamable SetSchema (t.set(X).stream())", () => {
         state.entities.maxPerTick = 100;
         const encoder = getEncoder(state);
 
-        // Put the stream into view mode before populating so it doesn't
-        // seed broadcast pending.
-        const placeholder = new StateView();
-        placeholder.add(state);
+        // Populated, and through a tick, before the client exists.
         for (let i = 0; i < 4; i++) {
             const e: SchemaType<typeof Entity> = new Entity();
             e.id = i;
             state.entities.add(e);
         }
         encoder.discardChanges();
-        placeholder.dispose();
 
         const client = createClientWithView(state);
         client.view.add(state);

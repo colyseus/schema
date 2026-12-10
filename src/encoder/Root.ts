@@ -10,7 +10,7 @@ import type { StreamableState } from "./streaming.js";
  * Minimal shape the encoder needs from a streamable collection. Both
  * `StreamSchema` and `.stream()`-decorated `MapSchema`/`SetSchema` etc.
  * satisfy this via a single lazily-allocated `_stream` slot — the
- * per-view / broadcast bookkeeping lives on that object, not directly
+ * per-view bookkeeping lives on that object, not directly
  * on the collection, so non-streaming instances pay zero Map/Set
  * allocation cost.
  */
@@ -153,8 +153,8 @@ export class Root {
     /**
      * Streamable collections attached under this Root — `StreamSchema`
      * plus any collection opted into streaming via `.stream()` on the
-     * builder. Encoder.encodeView / broadcast pass iterates this set to
-     * dispatch per-view / per-tick budget gates.
+     * builder. `Encoder.encodeView` iterates this set to drain each view's
+     * backlog under the per-tick budget.
      */
     public streamTrees: Set<Streamable> = new Set();
 

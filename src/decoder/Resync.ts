@@ -21,8 +21,8 @@ import type { DataChange } from "./DecodeOperation.js";
  *   through the same DELETE bookkeeping the regular decode path uses
  *   (DataChange DELETE → onRemove; removeRef → GC).
  *
- * Storage-specific pruning (journal upkeep, array compaction, stream
- * exemption) lives on each collection class as `[$resyncPrune]` — declared
+ * Storage-specific pruning (journal upkeep, array compaction) lives on
+ * each collection class as `[$resyncPrune]` — declared
  * on the `Collection` interface, so every collection kind must state its
  * own sweep semantics.
  *

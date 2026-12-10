@@ -1,4 +1,4 @@
-import { ChangeTree, Ref, viewTreeOf, refIdOf } from "./ChangeTree.js";
+import { ChangeTree, Ref, viewTreeOf } from "./ChangeTree.js";
 import { isEdgeLive } from "./changeTree/parentChain.js";
 import { fieldPassesViews, itemsShareVisibility } from "./changeTree/inheritedFlags.js";
 import { $childType, $fieldIndexesByViewTag, $getByIndex, $viewFieldIndexes } from "../types/symbols.js";
@@ -8,7 +8,7 @@ import type { KeyedRecorder } from "./KeyedRecorder.js";
 import { Metadata, resolveFieldType } from "../Metadata.js";
 import { spliceOne } from "../types/utils.js";
 import { fieldOf } from "./EncodeDescriptor.js";
-import { ensureStreamState, streamDequeueForView, streamEnqueueForView } from "./streaming.js";
+import { ensureStreamState, streamDequeueForView, streamEnqueueForView, type StreamableState } from "./streaming.js";
 import type { StreamSchema } from "../types/custom/StreamSchema.js";
 import type { MapSchema } from "../types/custom/MapSchema.js";
 import type { SetSchema } from "../types/custom/SetSchema.js";
@@ -510,6 +510,11 @@ export class StateView {
      * collection whose future items should all reach this view, use
      * {@link subscribe} instead.
      *
+     * An element of a stream (`t.stream()`, `.stream()` collections) joins
+     * this view's backlog of that stream and arrives within `maxPerTick`;
+     * `has()` answers false until then. Adding one the view was already sent
+     * sends nothing.
+     *
      * @param tag only the fields declared with this `@view(tag)` (default: the untagged `@view()` ones).
      *   On an object this view already sees, the tag reaches only what the view sees below it:
      *   objects attached since need their own `add()`.
@@ -520,18 +525,130 @@ export class StateView {
     }
 
     /**
-     * Internal: force-ship an object through `view.changes` without
-     * applying stream-element routing. Called by `Encoder._emitStreamPriority`
-     * when it's draining `_pendingByView` — the element is already out of
-     * pending at that point, so re-routing back into pending would be a
-     * loop. User code should always call `add()`.
+     * Internal: reveal a stream element to this view and bind it at `index`
+     * of `stream`, through `view.changes`. Called by
+     * `Encoder._emitStreamPriority` for each entry it takes out of the
+     * backlog. Returns the custom tags the view holds on the element (0 for
+     * none), which decide the tagged fields it may be sent.
      */
-    _addImmediate(obj: Ref, tag: number = DEFAULT_VIEW_TAG): void {
-        this._add(obj, tag, /* checkIncludeParent */ true, /* _skipStreamRouting */ true);
+    _deliverStreamEntry(stream: ChangeTree, index: number, element: Ref, elTree: ChangeTree): number {
+        const held = this.tagsOnTree(elTree); // from `add(element, tag)` while it was queued
+        const tag = held === 0 ? DEFAULT_VIEW_TAG : held;
+        if (elTree.parentTree === stream && elTree.parentIndex === index) {
+            this._add(element, tag, /* checkIncludeParent */ true, /* _skipStreamRouting */ true);
+            return held;
+        }
+        // The element's primary parent is another entry (a second key of a
+        // map) or another collection: bind this entry, not that one.
+        if (!this.isVisible(stream)) {
+            if (stream.parentTree !== undefined) this.addParentOf(stream, DEFAULT_VIEW_TAG);
+            this._add(stream.ref, DEFAULT_VIEW_TAG, false, false);
+        }
+        this.entriesOf(stream.refId).set(index, OPERATION.ADD); // before the element's own: Map order is topological
+        this._add(element, tag, false, true, stream);
+        return held;
+    }
+
+    /** Queue entry `index` of `stream` for this view, unless the view was sent it. Returns whether it is new to the backlog. */
+    private _queueStreamEntry(stream: ChangeTree, index: number): boolean {
+        const streamable = stream.ref as unknown as Streamable;
+        if (streamable._stream?.sentByView.get(this.id)?.has(index)) return false;
+        return streamEnqueueForView(streamable, this.id, index);
+    }
+
+    /**
+     * End this view's use of a stream: its subscription, its backlog and the
+     * record of what it was sent. With `notify` the client keeps the stream,
+     * so each entry it holds gets a DELETE and its element is hidden;
+     * without it the stream leaves the client along with an ancestor.
+     */
+    private _dropStream(stream: ChangeTree, notify: boolean): void {
+        this._clearSubscribed(stream);
+        const streamable: any = stream.ref;
+        const st: StreamableState | undefined = streamable._stream;
+        if (st === undefined) return;
+        const id = this.id;
+        st.priorityByView?.delete(id);
+        st.pendingByView.get(id)?.clear();
+        const sent = st.sentByView.get(id);
+        if (sent === undefined || sent.size === 0) return;
+        if (notify) {
+            const changes = this.entriesOf(stream.refId);
+            for (const index of sent) {
+                changes.set(index, OPERATION.DELETE);
+                const elTree: ChangeTree | undefined = viewTreeOf(streamable[$getByIndex](index));
+                if (elTree !== undefined) this._removeStreamElement(elTree);
+            }
+        }
+        sent.clear();
+    }
+
+    /**
+     * Queue (`queue`) or dequeue `tree` at every stream entry holding it.
+     * Dequeuing sends a DELETE where the view was sent the entry. Returns
+     * whether a backlog gained an entry.
+     */
+    private _routeStreamEntries(tree: ChangeTree, queue: boolean): boolean {
+        const ref = tree.ref;
+        let changed = false;
+        let edges = 0;
+        let exact = true;
+        const primary = tree.parentTree;
+        if (primary !== undefined) {
+            edges++;
+            if (primary.isStreamCollection) {
+                const index = tree.parentIndex!;
+                if ((primary.ref as any)[$getByIndex](index) !== ref) exact = false;
+                else if (this._routeStreamEntry(primary, index, queue)) changed = true;
+            }
+        }
+        for (let e = tree.aux?.extraParents; e !== undefined; e = e.next) {
+            edges++;
+            if (!e.tree.isStreamCollection) continue;
+            if ((e.tree.ref as any)[$getByIndex](e.index) !== ref) exact = false;
+            else if (this._routeStreamEntry(e.tree, e.index, queue)) changed = true;
+        }
+        // A parent holding the instance at two indexes records one of them
+        // (see `addParent`), which may be the one it was since removed from:
+        // look the others up.
+        if (exact && (this._root?.refCount.get(tree.refId) ?? 0) <= edges) return changed;
+        const scan = (child: ChangeTree, index: number, stream: ChangeTree) => {
+            if (child === tree && this._routeStreamEntry(stream, index, queue)) changed = true;
+        };
+        if (primary?.isStreamCollection) primary.forEachChild((child, index) => scan(child, index, primary));
+        for (let e = tree.aux?.extraParents; e !== undefined; e = e.next) {
+            const stream = e.tree;
+            if (stream.isStreamCollection) stream.forEachChild((child, index) => scan(child, index, stream));
+        }
+        return changed;
+    }
+
+    private _routeStreamEntry(stream: ChangeTree, index: number, queue: boolean): boolean {
+        if (queue) return this._queueStreamEntry(stream, index);
+        this._dequeueStreamEntry(stream, index);
+        return false;
+    }
+
+    /**
+     * Hide a stream element: out of the backlog of every stream holding it,
+     * a DELETE where it was sent, and its tags and subtree with it.
+     */
+    private _removeStreamElement(tree: ChangeTree): void {
+        this._routeStreamEntries(tree, false);
+        this.removeAllTagsOnTree(tree);
+        if (!this.isVisible(tree)) return; // still queued: the client never held it
+        this.unmarkVisible(tree);
+        this._dropPendingEntries(tree); // e.g. a tagged add this tick
+        this._unbindGated(tree);
+        this._recursiveDeleteVisibleChangeTree(tree);
+    }
+
+    private _dequeueStreamEntry(stream: ChangeTree, index: number): void {
+        streamDequeueForView(stream.ref as unknown as Streamable, this.id, stream.refId, index, this.changes);
     }
 
     /** `via`: the parent whose recursion or snapshot reaches `obj`, and binds it there. */
-    private _add(obj: Ref, tag: number, checkIncludeParent: boolean, _skipStreamRouting: boolean, via?: ChangeTree) {
+    private _add(obj: Ref, tag: number, checkIncludeParent: boolean, _skipStreamRouting: boolean, via?: ChangeTree): boolean {
         const changeTree: ChangeTree = viewTreeOf(obj);
         if (!changeTree) {
             console.warn(
@@ -570,7 +687,7 @@ export class StateView {
         // collection (StreamSchema element, or an entry in a .stream()
         // MapSchema), subscribe this element to the stream's per-view
         // pending. The element is NOT marked visible here — visibility is
-        // flipped on by the encoder's priority pass (`_addImmediate`) when
+        // flipped on by the encoder's priority pass (`_deliverStreamEntry`) when
         // it actually ships the element. This is load-bearing: if the
         // element were visible before the priority pass, `encodeAllView`
         // would full-sync-emit it on bootstrap and `encodeView`'s normal
@@ -581,14 +698,30 @@ export class StateView {
         // logic discovers visibility. This matches the rationale that led
         // to StateView in the first place: per-client visibility as a
         // game-loop-cadence operation, not an encode-time predicate.
-        const parentStreamTree = viewTreeOf(parentChangeTree);
-        if (!_skipStreamRouting && parentStreamTree?.isStreamCollection) {
-            streamEnqueueForView(
-                parentChangeTree as unknown as Streamable,
-                this.id,
-                changeTree.parentIndex!,
-            );
-            return true;
+        //
+        // Every stream entry holding the element is queued, unless the view
+        // was sent it already: the client holds that one, and sending it
+        // again would spend the budget of the entries still waiting.
+        if (!_skipStreamRouting) {
+            const stream = changeTree.parentTree;
+            const inStream = stream !== undefined && stream.isStreamCollection;
+            if (inStream || changeTree.aux?.extraParents !== undefined) {
+                const queued = this._routeStreamEntries(changeTree, true);
+                if (inStream) {
+                    if (!this.isVisible(changeTree)) {
+                        // kept on the tree until the priority pass delivers the element with it
+                        if (tag !== DEFAULT_VIEW_TAG) this.addTag(changeTree, tag);
+                        // `items`: the explicitly added elements, so `clear()` reaches the ones still queued
+                        if (queued && this.iterable && checkIncludeParent) this.items.push(obj);
+                        return true;
+                    }
+                    if (tag === DEFAULT_VIEW_TAG) return false;
+                    // Delivered: a tagged add opens that tag's fields, as on any
+                    // object the view sees. Its entries stay the stream's to bind.
+                    if (this.iterable && checkIncludeParent && this.items.indexOf(obj) === -1) this.items.push(obj);
+                    return this._add(obj, tag, false, true, stream);
+                }
+            }
         }
 
         // Collection types (ArraySchema / MapSchema / etc.) have no
@@ -607,7 +740,8 @@ export class StateView {
         // re-add: a late-attached client may not have consumed earlier
         // drains). Callers wanting cheap idempotence can guard with
         // `view.has(obj)`.
-        if (this.iterable && checkIncludeParent
+        // (not from the priority pass: a stream element is listed when it is added)
+        if (this.iterable && checkIncludeParent && !_skipStreamRouting
             && (!wasVisible || this.items.indexOf(obj) === -1)) {
             this.items.push(obj);
         }
@@ -692,11 +826,13 @@ export class StateView {
             const byTag = metadata?.[$fieldIndexesByViewTag];
             if (byTag !== undefined) {
                 for (let bits = tag; bits > 0; bits &= bits - 1) {
-                    byTag[bits & -bits]?.forEach((index) => {
-                        if (changeTree.getChange(index) !== OPERATION.DELETE) {
-                            changes.set(index, OPERATION.ADD);
+                    const indexes = byTag[bits & -bits];
+                    if (indexes === undefined) continue;
+                    for (let i = 0; i < indexes.length; i++) {
+                        if (changeTree.getChange(indexes[i]) !== OPERATION.DELETE) {
+                            changes.set(indexes[i], OPERATION.ADD);
                         }
-                    });
+                    }
                 }
             }
         }
@@ -763,6 +899,9 @@ export class StateView {
      * If a descendant has `isNew=false` (rare: a detached sub-collection
      * was re-attached to a fresh parent), fall back to the full `_add`
      * path for that branch so its cumulative state is emitted correctly.
+     *
+     * Stops at a stream: its elements reach a view only through the
+     * stream's own backlog (`subscribe()` / `add(element)`), as in `_add`.
      */
     private _markSubtreeVisible(tree: ChangeTree, tag: number): void {
         const tags = tree.encDescriptor.tags;
@@ -776,7 +915,7 @@ export class StateView {
 
             if (child.isNew) {
                 this.markVisible(child);
-                this._markSubtreeVisible(child, tag);
+                if (!child.isStreamCollection) this._markSubtreeVisible(child, tag);
             } else {
                 this._add(child.ref, tag, false, false, tree);
             }
@@ -909,7 +1048,12 @@ export class StateView {
 
     private _syncGatedEdge(tree: ChangeTree, parent: ChangeTree, index: number, bind: boolean): void {
         if (parent._isSchema || !parent.isFiltered) return;
-        if (parent.isStreamCollection || itemsShareVisibility(parent)) return; // streams queue their own elements
+        if (parent.isStreamCollection) {
+            // a stream queues its own elements; one hidden through another parent leaves it
+            if (!bind) this._dequeueStreamEntry(parent, index);
+            return;
+        }
+        if (itemsShareVisibility(parent)) return;
         if (!this.isVisible(parent) && !parent.isVisibilitySharedWithParent) return; // hidden for good: skip the scan below
         if (parent.root !== tree.root || !isEdgeLive(tree, parent, index)) return; // detached edges linger
         if (!this.isChangeTreeVisible(parent)) return; // the client doesn't hold the collection
@@ -966,6 +1110,9 @@ export class StateView {
     /**
      * Hide `obj` from this view.
      *
+     * Hiding a stream, or an object that holds one, also ends this view's
+     * subscription to that stream and drops its backlog.
+     *
      * @param tag only the fields declared with this `@view(tag)`: `obj` itself stays visible (default: `obj` and its subtree)
      */
     remove(obj: Ref, tag?: number): this; // hide _isClear parameter from public API
@@ -991,43 +1138,31 @@ export class StateView {
         // DELETE via `view.changes` for the next encodeView drain.
         const parentTree = changeTree.parentTree;
         if (parentTree?.isStreamCollection) {
-            this.unmarkVisible(changeTree);
-            if (this.iterable && !_isClear) {
-                spliceOne(this.items, this.items.indexOf(obj));
+            if (tag === DEFAULT_VIEW_TAG) {
+                if (this.iterable && !_isClear) {
+                    spliceOne(this.items, this.items.indexOf(obj));
+                }
+                this._removeStreamElement(changeTree);
+                return this;
             }
-            streamDequeueForView(
-                changeTree.parent as unknown as Streamable,
-                this.id,
-                parentTree.refId!,
-                changeTree.parentIndex!,
-                this.changes,
-            );
-            this._recursiveDeleteVisibleChangeTree(changeTree);
-            return this;
+            if (!this.isVisible(changeTree)) {
+                // still queued: the client holds no field to delete
+                this.removeTag(changeTree, tag);
+                return this;
+            }
+            // delivered: a tagged remove closes that tag's fields, as on any object
         }
 
-        // ── Streamable-collection unsubscribe (the stream itself) ─────
-        // Flush DELETE for every sent position and drop pending. After
-        // this, the stream is no longer visible to this view — any future
-        // `stream.add()` would still seed broadcast pending (if no views)
-        // but would NOT re-seed per-view pending (user must re-subscribe).
+        // ── Streamable collection (the stream itself) ─────────────────
+        // DELETE for every entry the view was sent, each element hidden,
+        // the backlog dropped and the subscription ended: nothing of the
+        // stream reaches this view until it is added or subscribed again.
         if (changeTree.isStreamCollection) {
-            this.unmarkVisible(changeTree);
             if (this.iterable && !_isClear) {
                 spliceOne(this.items, this.items.indexOf(obj));
             }
-            const streamRef: any = changeTree.ref;
-            const st = streamRef._stream;
-            if (st !== undefined) {
-                st.pendingByView.get(this.id)?.clear();
-                const sent = st.sentByView.get(this.id);
-                if (sent !== undefined && sent.size > 0) {
-                    const streamRefId = refIdOf(streamRef);
-                    const changes = this.entriesOf(streamRefId);
-                    for (const pos of sent) changes.set(pos, OPERATION.DELETE);
-                    sent.clear();
-                }
-            }
+            this._dropStream(changeTree, true);
+            this.unmarkVisible(changeTree);
             return this;
         }
 
@@ -1084,8 +1219,10 @@ export class StateView {
 
             } else {
                 // delete all "tagged" properties.
-                metadata?.[$viewFieldIndexes]?.forEach((index) =>
-                    this._removeViewField(changeTree, changes, index));
+                const indexes = metadata?.[$viewFieldIndexes];
+                if (indexes !== undefined) {
+                    for (let i = 0; i < indexes.length; i++) this._removeViewField(changeTree, changes, indexes[i]);
+                }
             }
 
             if (wasVisible) this._unbindGated(changeTree, viaCollection ? parentTree : undefined); // after the branch above: it reads the pending ADD this drops
@@ -1096,8 +1233,9 @@ export class StateView {
             const byTag = metadata?.[$fieldIndexesByViewTag];
             if (byTag !== undefined) {
                 for (let bits = tag; bits > 0; bits &= bits - 1) {
-                    byTag[bits & -bits]?.forEach((index) =>
-                        this._removeViewField(changeTree, changes, index));
+                    const indexes = byTag[bits & -bits];
+                    if (indexes === undefined) continue;
+                    for (let i = 0; i < indexes.length; i++) this._removeViewField(changeTree, changes, indexes[i]);
                 }
             }
         }
@@ -1224,7 +1362,7 @@ export class StateView {
         this._setSubscribed(tree);
 
         // Already-visible collection: walk current children and mark them
-        // visible. We DO NOT force-seed via `_addImmediate` / view.changes
+        // visible. We DO NOT force-seed through view.changes
         // — the encoder's natural emission paths handle it:
         //
         //   - `encodeAllView` (first-tick bootstrap): walks the tree
@@ -1241,9 +1379,9 @@ export class StateView {
         // subscription must enqueue positions into `_pendingByView`
         // where the priority pass drains them per `maxPerTick`.
         if (tree.isStreamCollection) {
-            const streamable = collection as unknown as Streamable;
+            // (not the entries a per-element `add()` already delivered)
             tree.forEachChild((_child, index) => {
-                streamEnqueueForView(streamable, this.id, index);
+                this._queueStreamEntry(tree, index);
             });
         } else if (!introduced) {
             tree.forEachChild((child) => {
@@ -1256,9 +1394,11 @@ export class StateView {
 
     /**
      * End a persistent subscription. Queues DELETE for every already-sent
-     * child and clears any pending. After this call, future content
-     * changes on the collection no longer auto-flow to this view (though
-     * direct `view.add(element)` calls still work for per-entity use).
+     * child, hides it from this view, and clears any pending. After this
+     * call, future content changes on the collection no longer auto-flow to
+     * this view (though direct `view.add(element)` calls still work for
+     * per-entity use). On a stream this also drops the view's `priority`
+     * callback.
      */
     unsubscribe(collection: Ref): this {
         const tree: ChangeTree = viewTreeOf(collection);
@@ -1274,26 +1414,19 @@ export class StateView {
         const collectionRefId = tree.refId;
 
         if (tree.isStreamCollection) {
-            // Streams: clear pending + queue DELETE for everything in sent.
-            const st = (collection as any)._stream;
-            if (st !== undefined) {
-                st.pendingByView.get(this.id)?.clear();
-                const sent: Set<number> | undefined = st.sentByView.get(this.id);
-                if (sent !== undefined && sent.size > 0) {
-                    const changes = this.entriesOf(collectionRefId);
-                    for (const pos of sent) changes.set(pos, OPERATION.DELETE);
-                    sent.clear();
-                }
-            }
+            // Streams: clear pending + DELETE and hide everything in sent.
+            this._dropStream(tree, true);
         } else {
             // Non-streams: queue DELETE for every current child and
-            // unmark their visibility so subsequent mutations stop
-            // reaching this view. ArraySchema children are keyed by identity
-            // (see `changes` field docs); others by their stable index.
+            // unmark it and its subtree, which leaves the client with it, so
+            // subsequent mutations stop reaching this view. ArraySchema
+            // children are keyed by identity (see `changes` field docs);
+            // others by their stable index.
             const isArray = tree.isArray;
             tree.forEachChild((childTree, index) => {
                 this.entriesOf(collectionRefId).set(isArray ? childTree : index, OPERATION.DELETE);
                 this.unmarkVisible(childTree);
+                this._recursiveDeleteVisibleChangeTree(childTree);
             });
         }
 
@@ -1358,6 +1491,8 @@ export class StateView {
 
     /** Hide a descendant that `remove()` takes out with its owner. */
     private _hide(tree: ChangeTree): void {
+        // (a stream may hold a backlog for a view that never saw it)
+        if (tree.isStreamCollection) this._dropStream(tree, false);
         if (!this.isVisible(tree)) return;
         this.unmarkVisible(tree);
         this._unbindGated(tree);

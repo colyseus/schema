@@ -82,6 +82,43 @@ describe("StateView#subscribe", () => {
             encodeMultiple(encoder, state, [client]);
             assert.strictEqual(client.state.items.length, 0);
         });
+
+        it("unsubscribe hides what the items hold: their later changes send nothing", () => {
+            class Vec extends Schema { @type("number") x: number = 0; }
+            class Item extends Schema {
+                @type("number") id: number = 0;
+                @type(Vec) pos = new Vec();
+            }
+            class State extends Schema {
+                @view() @type([Item]) items = new ArraySchema<Item>();
+            }
+            const state = new State();
+            const encoder = getEncoder(state);
+            const client = createClientWithView(state);
+            client.view.add(state);
+            client.view.subscribe(state.items);
+
+            const item = new Item().assign({ id: 1 });
+            state.items.push(item);
+            encodeMultiple(encoder, state, [client]);
+            assert.strictEqual(client.state.items[0].pos.x, 0);
+
+            client.view.unsubscribe(state.items);
+            encodeMultiple(encoder, state, [client]);
+
+            const lines: string[] = [];
+            const warn = console.warn, error = console.error;
+            console.warn = console.error = (...args: any[]) => { lines.push(args.map(String).join(" ")); };
+            try {
+                item.pos.x = 5;
+                item.id = 2;
+                encodeMultiple(encoder, state, [client]);
+            } finally { console.warn = warn; console.error = error; }
+
+            assert.deepStrictEqual(lines, []);
+            assert.strictEqual(client.state.items.length, 0);
+            assert.strictEqual(client.view.has(item.pos), false);
+        });
     });
 
     describe("MapSchema", () => {
