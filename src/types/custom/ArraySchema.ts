@@ -869,13 +869,18 @@ export class ArraySchema<V = any> implements Array<V>, Collection<number, V>, IR
             // ...the rest have no slot to take: widen the wire layout
             if (insertCount > reuse) {
                 self.$insertSlots(this, base + reuse, insertItems.slice(reuse));
+
+                // unsent slots left over sit past the reused run (a slot
+                // deleted earlier this tick can split what this call deleted),
+                // so the slots just opened pushed them up
+                if (unsent !== undefined) {
+                    for (let i = 0; i < unsent.length; i++) { unsent[i] += insertCount - reuse; }
+                }
             }
         }
 
-        // Unsent slots nothing took over. Inserting past `reuse` implies every
-        // deleted slot was reused, so this never coexists with `$insertSlots`
-        // above and `base` never needs recomputing. Descending: each erase
-        // shifts the slots above it. One reindex from the lowest covers all.
+        // Unsent slots nothing took over. Descending: each erase shifts the
+        // slots above it. One reindex from the lowest covers all.
         if (unsent !== undefined && unsent.length > 0) {
             for (let i = unsent.length - 1; i >= 0; i--) { self.$cancelAdd(unsent[i], false); }
             self.$reindexChildren(unsent[0]);

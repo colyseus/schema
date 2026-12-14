@@ -1554,6 +1554,34 @@ describe("ArraySchema Tests", () => {
 
                 assertInSync(state, decodedState, [10, 11, 2, 3, 4, 5, 6, 7, 8, 9]);
             });
+
+            it("should insert over a same-tick pop() + push()", () => {
+                const { state, decodedState } = setup();
+
+                state.items.pop();
+                state.items.push(item(10));
+                state.items.splice(8, 2, item(11), item(12), item(13));
+                decodedState.decode(state.encode());
+
+                assertInSync(state, decodedState, [0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13]);
+            });
+
+            it("should insert over a same-tick pop() + push() with primitive children", () => {
+                const state = new PrimitiveState();
+                state.items.push(0, 1);
+
+                const decodedState = createInstanceFromReflection(state);
+                decodedState.decode(state.encode());
+
+                state.items.pop();
+                state.items.push(2);
+                state.items.splice(0, 2, 3, 4, 5);
+                decodedState.decode(state.encode());
+
+                assert.deepStrictEqual([3, 4, 5], state.items.toJSON());
+                assert.deepStrictEqual(state.items.toJSON(), decodedState.items.toJSON());
+                assertDeepStrictEqualEncodeAll(state);
+            });
         });
 
         describe("arguments are normalized like Array#splice (#252)", () => {
