@@ -1,5 +1,5 @@
 import * as assert from "assert";
-import { ChangeTree, Schema, type, view, $changes, ArraySchema, MapSchema, Encoder } from "../src";
+import { ChangeTree, Schema, type, view, $changes, ArraySchema, MapSchema, Encoder, StateView } from "../src";
 import { assertDeepStrictEqualEncodeAll, createInstanceFromReflection, encodeAndAssertEquals } from "./Schema";
 
 describe("Parent Chain", () => {
@@ -151,17 +151,57 @@ describe("Parent Chain", () => {
         assert.strictEqual(itemChangeTree.parentIndex, 2);
         assert.strictEqual(itemChangeTree.getAllParents().length, 2);
 
-        // Try to add the same parent again with different index
+        // Re-adding a non-primary parent with a new index moves that parent's
+        // entry only; the primary parent keeps its own index.
         itemChangeTree.addParent(inventory1, 3);
         assert.strictEqual(itemChangeTree.parent, inventory2);
-        assert.strictEqual(itemChangeTree.parentIndex, 3);
-        assert.strictEqual(itemChangeTree.getAllParents().length, 2, "Should add parent with different index");
+        assert.strictEqual(itemChangeTree.parentIndex, 2);
+        assert.strictEqual(itemChangeTree.indexInParent(inventory1), 3);
+        assert.strictEqual(itemChangeTree.getAllParents().length, 2, "Should not add duplicate parent with different index");
 
         // Try to add the same parent with same index again
         itemChangeTree.addParent(inventory1, 3);
         assert.strictEqual(itemChangeTree.parent, inventory2);
-        assert.strictEqual(itemChangeTree.parentIndex, 3);
+        assert.strictEqual(itemChangeTree.parentIndex, 2);
+        assert.strictEqual(itemChangeTree.indexInParent(inventory1), 3);
         assert.strictEqual(itemChangeTree.getAllParents().length, 2, "Should not add duplicate parent with same index");
+    });
+
+    it("re-adding a shared instance to a secondary parent keeps the primary parent's index", () => {
+        class Card extends Schema {
+            @type("string") id: string = "";
+        }
+        class Player extends Schema {
+            @type("string") name: string = "";
+            @view() @type([Card]) hand = new ArraySchema<Card>();
+            @type(Card) option: Card;
+        }
+        class Table extends Schema {
+            @type([Player]) players = new ArraySchema<Player>();
+        }
+
+        const table = new Table();
+        const player = new Player();
+        table.players.push(player);
+        const encoder = new Encoder(table);
+
+        const card = new Card().assign({ id: "shared" });
+        for (let i = 0; i < 5; i++) player.hand.push(new Card().assign({ id: `filler-${i}` }));
+        player.hand.push(card);
+        player.option = card;
+        player.hand.push(card);
+
+        const tree = card[$changes] as ChangeTree;
+        assert.strictEqual(tree.parent, player);
+        assert.strictEqual(tree.parentIndex, Player[Symbol.metadata]["option"]);
+
+        const stateView = new StateView();
+        stateView.add(player);
+        stateView.add(card);
+
+        const it = { offset: 0 };
+        encoder.encode(it);
+        assert.doesNotThrow(() => encoder.encodeView(stateView, it.offset, it));
     });
 
     it("findParent / getAllParents hand out detached copies", () => {

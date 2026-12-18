@@ -25,8 +25,7 @@ export function addParent(tree: ChangeTree, parent: Ref, index: number): boolean
 
         // Check extra parents for duplicate
         if (hasParent(tree, (p, _) => p[$changes] === parent[$changes])) {
-            // Match old behavior: update primary parent's index
-            tree._parentIndex = index;
+            setParentIndex(tree, parent, index);
             return true;
         }
     }
