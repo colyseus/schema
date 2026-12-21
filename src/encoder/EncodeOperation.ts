@@ -1,10 +1,11 @@
-import { OPERATION, TYPE_ID } from "../encoding/spec.js";
+import { OPERATION, SWITCH_TO_STRUCTURE, TYPE_ID } from "../encoding/spec.js";
 import { $changes, $childType, $encoders, $getByIndex, $refId, $values } from "../types/symbols.js";
 
 import { encode } from "../encoding/encode.js";
 
-import { REATTACHED_CHILD, type ChangeTree, type Ref } from "./ChangeTree.js";
+import { PENDING_SHIPPED_BY_FULL_SYNC, REATTACHED_CHILD, type ChangeTree, type Ref } from "./ChangeTree.js";
 import type { Encoder } from "./Encoder.js";
+import type { StateView } from "./StateView.js";
 import type { Schema } from "../Schema.js";
 
 import type { Iterator } from "../encoding/decode.js";
@@ -335,4 +336,122 @@ export const encodeArray: EncodeOperation = function (
         operation,
         it
     );
+}
+
+/** Is `item` (possibly an empty slot) an array element this view's client gets? */
+function isItemVisible(item: any, view: StateView): boolean {
+    return item !== undefined && view.isChangeTreeVisible(item[$changes]);
+}
+
+/**
+ * Would `encodeArray`'s by-identity ops leave this view's client with a
+ * different array than the server's? ADD_BY_REFID appends, so that takes:
+ * - an item inserted ahead of one the client already holds;
+ * - a replaced slot: the op names the new item only, not the one it displaced;
+ * - an instance removed after its re-insert (`push(a[0]); shift()`): the ADD
+ *   is a no-op on a client still holding it, then the DELETE drops it.
+ *
+ * Tail churn (push / pop / shift) never walks past this tick's own ops.
+ */
+export function needsArrayOrder(changeTree: ChangeTree, view: StateView): boolean {
+    const ref = changeTree.refTarget as any; // raw ArraySchema
+    if (typeof ref[$childType] === "string") { return false; } // primitives keep positional ops
+
+    // after a CLEAR every item is an ADD, recorded lowest slot first
+    if (changeTree.collPureOps?.[0]?.[1] === OPERATION.CLEAR) { return false; }
+
+    const { items, tmpItems, deletedIndexes, replacedItems } = ref;
+    const ops = changeTree.collDirty!;
+    let firstAdd = Infinity;
+    let lastAdd = -1;
+
+    // `view.add()` bindings went out first, in the order they were added
+    const bound = view.changes.get(ref[$refId]);
+    if (bound !== undefined) {
+        for (const [key, op] of bound) {
+            if (typeof key === "number" || op !== OPERATION.ADD) { continue; }
+            const slot = key.indexInParent(changeTree.ref);
+            if (slot === undefined || tmpItems[slot]?.[$changes] !== key) { continue; } // gone since
+            if (slot < lastAdd) { return true; }
+            firstAdd = Math.min(firstAdd, slot);
+            lastAdd = slot;
+        }
+    }
+    const isBound = (item: any) => bound?.get(item[$changes]) === OPERATION.ADD;
+
+    for (const [slot, op] of ops) {
+        if (isItemVisible(replacedItems?.[slot], view)) { return true; }
+
+        if ((op & OPERATION.ADD) === OPERATION.ADD) {
+            if (!isItemVisible(tmpItems[slot], view) || isBound(tmpItems[slot])) { continue; }
+            if (slot < lastAdd) { return true; }
+            firstAdd = Math.min(firstAdd, slot);
+            lastAdd = slot;
+
+        } else if (
+            op === OPERATION.DELETE && lastAdd !== -1 &&
+            (changeTree.flags & REATTACHED_CHILD) !== 0 &&
+            items.includes(tmpItems[slot])
+        ) {
+            return true;
+        }
+    }
+
+    if (lastAdd === -1) { return false; }
+
+    // a client that joined mid-tick holds some of these ADDs already
+    if ((changeTree.flags & PENDING_SHIPPED_BY_FULL_SYNC) !== 0) { return true; }
+
+    for (let slot = tmpItems.length - 1; slot > firstAdd; slot--) {
+        if (deletedIndexes[slot] === true || (ops.get(slot)! & OPERATION.ADD) === OPERATION.ADD) { continue; }
+        if (isItemVisible(tmpItems[slot], view) && !isBound(tmpItems[slot])) { return true; }
+    }
+    return false;
+}
+
+/**
+ * Per-view patch of a filtered array when `needsArrayOrder`: settle which
+ * items the client holds by identity, then state the index of each. Wire
+ * slots mean nothing to a client that may hold a subset, so indexes count the
+ * items visible to `view`. They go out as REPLACE, as in `sort()`: it moves an
+ * instance without touching its refCount, and is a no-op where it already is.
+ *
+ * All of them, not just the ones past the insert: the client's order may
+ * already differ (`view.add()` of an item mid-array appends it), and moving
+ * only some would then overwrite an item without placing it elsewhere.
+ */
+export function encodeArrayInOrder(encoder: Encoder, bytes: Uint8Array, changeTree: ChangeTree, it: Iterator, view: StateView) {
+    const ref = changeTree.refTarget as any; // raw ArraySchema
+    const items: any[] = ref.items;
+    const ops = changeTree.collDirty!;
+
+    const deleted = new Set<any>(); // re-inserted then removed again, an item has two
+    for (const [slot, op] of ops) {
+        if ((op & OPERATION.DELETE) !== OPERATION.DELETE) { continue; }
+        const item = deletedArrayItem(ref, slot);
+        if (!isItemVisible(item, view) || deleted.has(item) || items.includes(item)) { continue; }
+        bytes[it.offset++] = OPERATION.DELETE_BY_REFID;
+        encode.number(bytes, item[$refId], it);
+        deleted.add(item);
+    }
+
+    for (const [slot, op] of ops) {
+        if ((op & OPERATION.ADD) === OPERATION.ADD && isItemVisible(ref.tmpItems[slot], view)) {
+            encodeArray(encoder, bytes, changeTree, slot, OPERATION.ADD, it, false, true);
+        }
+    }
+
+    // the decoder closes the holes DELETEs leave when it switches structure
+    if (deleted.size > 0) {
+        bytes[it.offset++] = SWITCH_TO_STRUCTURE & 255;
+        encode.number(bytes, ref[$refId], it);
+    }
+
+    let index = 0;
+    for (const item of items) {
+        if (!isItemVisible(item, view)) { continue; }
+        bytes[it.offset++] = OPERATION.REPLACE;
+        encode.number(bytes, index++, it);
+        encode.number(bytes, item[$refId], it);
+    }
 }

@@ -1,7 +1,7 @@
 import * as assert from "assert";
 import * as util from "util";
 import { Schema, type, view, schema, t, ArraySchema, MapSchema, StateView, Encoder, ChangeTree, $changes, $refId, OPERATION, SetSchema, CollectionSchema } from "../src";
-import { createClientWithView, encodeMultiple, assertEncodeAllMultiple, getDecoder, getEncoder, createInstanceFromReflection, encodeAllForView, encodeAllMultiple, assertRefIdCounts, assertNoOrphanRefs, InheritanceRoot, Position } from "./Schema";
+import { createClientWithView, encodeMultiple, assertEncodeAllMultiple, getDecoder, getEncoder, createInstanceFromReflection, encodeAllForView, encodeAllMultiple, assertRefIdCounts, assertNoOrphanRefs, InheritanceRoot, Position, type ClientWithState } from "./Schema";
 import { nanoid } from "nanoid";
 
 describe("StateView", () => {
@@ -6036,6 +6036,200 @@ describe("StateView", () => {
                 const expected = [...state.rows].filter((row) => shown.has(row)).map((row) => row.text).sort();
                 assert.deepStrictEqual(tick(), expected);
             }
+        });
+    });
+
+    describe("inserts in a filtered array keep the server's order", () => {
+        // A filtered array names its items by refId, and the decoder appends
+        // the ones it doesn't hold. An insert ahead of an item the client
+        // already holds must also say where the items go, counting only the
+        // ones that client can see.
+        const TAG = 1;
+        class Item extends Schema {
+            @type("number") id: number;
+            @type("number") hits: number = 0;
+        }
+        class TaggedState extends Schema {
+            @view(TAG) @type([Item]) items = new ArraySchema<Item>();
+        }
+        class PerItemState extends Schema {
+            @view() @type([Item]) items = new ArraySchema<Item>();
+        }
+
+        const item = (id: number) => new Item().assign({ id });
+        const move = (items: ArraySchema<Item>, from: number, to: number) => {
+            const [moved] = items.splice(from, 1);
+            items.splice(to, 0, moved);
+        };
+
+        type State = TaggedState | PerItemState;
+        type Client = ClientWithState<State> & { sees: (item: Item) => boolean };
+
+        function assertClient(state: State, client: Client) {
+            const expected = state.items.filter(client.sees);
+            const { refCount } = client.decoder.root;
+            assert.deepStrictEqual(
+                client.state.items.map((i) => ({ ...i.toJSON() })),
+                expected.map((i) => ({ ...i.toJSON() })),
+            );
+            for (const { [$refId]: refId } of expected) { assert.strictEqual(refCount[refId], 1); }
+            assertNoOrphanRefs(state, client.state);
+        }
+
+        /** Items 1 to 6 are synced, then each of `ticks` runs as a single patch. */
+        function run(state: State, viewers: Array<Client["sees"]>, ticks: Array<(items: ArraySchema<Item>) => void>) {
+            const encoder = getEncoder(state);
+            for (let id = 1; id <= 6; id++) { state.items.push(item(id)); }
+
+            const clients: Client[] = viewers.map((sees) => ({ ...createClientWithView(state), sees }));
+            const updateViews = () => clients.forEach(({ view, sees }) => {
+                if (state instanceof TaggedState) {
+                    if (!view.has(state)) { view.add(state, TAG); }
+                } else {
+                    state.items.forEach((i) => { if (sees(i) && !view.has(i)) { view.add(i); } });
+                }
+            });
+            const sync = () => {
+                updateViews();
+                encodeMultiple(encoder, state, clients);
+                clients.forEach((client) => assertClient(state, client));
+            };
+
+            sync();
+            for (const tick of ticks) {
+                tick(state.items);
+                sync();
+            }
+            state.items[0].hits++; // later patches still reach the right item
+            state.items.push(item(99));
+            sync();
+        }
+
+        const everyItem = () => true;
+        const cases: { [name: string]: Array<(items: ArraySchema<Item>) => void> } = {
+            "splice() insert": [(items) => items.splice(2, 0, item(7))],
+            "unshift()": [(items) => items.unshift(item(7))],
+            "two inserts": [(items) => { items.splice(4, 0, item(7)); items.splice(1, 0, item(8), item(9)); }],
+            "insert and push()": [(items) => { items.push(item(7)); items.unshift(item(8)); }],
+            "remove and insert": [(items) => { items.shift(); items.splice(2, 0, item(7)); }],
+            "move an instance to a lower index": [(items) => move(items, 4, 0)],
+            "move an instance to a higher index": [(items) => move(items, 0, 3)],
+            "push() the first item, then shift()": [(items) => { items.push(items[0]); items.shift(); }],
+            "splice-replace": [(items) => items.splice(2, 1, item(7))],
+            "index write": [(items) => { items[2] = item(7); }],
+            "index write at the end": [(items) => { items[5] = item(7); }],
+            "insert and mutate": [(items) => { items.unshift(item(7)); items[3].hits++; }],
+            "inserts across several patches": [
+                (items) => items.unshift(item(7)),
+                (items) => items.pop(),
+                (items) => items.splice(3, 0, item(8)),
+                (items) => move(items, 5, 1),
+            ],
+        };
+
+        for (const [name, ticks] of Object.entries(cases)) {
+            it(`${name}: @view(TAG) array`, () => {
+                run(new TaggedState(), [everyItem], ticks);
+            });
+            it(`${name}: @view() array, views with different items`, () => {
+                run(new PerItemState(), [everyItem, (i) => i.id % 2 === 1, (i) => i.id % 3 !== 1], ticks);
+            });
+        }
+
+        it("items added to the view in a different order than inserted", () => {
+            const state = new PerItemState();
+            const encoder = getEncoder(state);
+            state.items.push(item(1));
+            const client = { ...createClientWithView(state), sees: everyItem };
+            client.view.add(state.items[0]);
+            encodeMultiple(encoder, state, [client]);
+
+            state.items.push(item(2), item(3));
+            client.view.add(state.items[2]);
+            client.view.add(state.items[1]);
+            encodeMultiple(encoder, state, [client]);
+            assertClient(state, client);
+        });
+
+        it("an insert no item of the view comes after sends nothing extra", () => {
+            const state = new PerItemState();
+            const encoder = getEncoder(state);
+            state.items.push(item(1), item(2), item(3));
+            const client = createClientWithView(state);
+            client.view.add(state.items[0]);
+            encodeMultiple(encoder, state, [client]);
+
+            state.items.splice(1, 0, item(4)); // hidden, like the items after it
+            const [patch] = encodeMultiple(encoder, state, [client]);
+            assert.strictEqual(patch.length, 0);
+        });
+
+        it("a client joining between two inserts of the same tick", () => {
+            const state = new TaggedState();
+            const encoder = getEncoder(state);
+            state.items.push(item(1));
+            const early = { ...createClientWithView(state), sees: everyItem };
+            early.view.add(state, TAG);
+            encodeMultiple(encoder, state, [early]);
+
+            state.items.push(item(2));
+            const late = { ...createClientWithView(state), sees: everyItem };
+            late.view.add(state, TAG);
+            encodeAllForView(encoder, late);
+            state.items.splice(1, 0, item(3));
+
+            encodeMultiple(encoder, state, [early, late]);
+            assertClient(state, early);
+            assertClient(state, late);
+        });
+
+        it("onAdd() / onRemove() fire only for items that came or went", () => {
+            const state = new TaggedState();
+            const encoder = getEncoder(state);
+            state.items.push(item(1), item(2), item(3));
+            const client = createClientWithView(state);
+            client.view.add(state, TAG);
+            encodeMultiple(encoder, state, [client]);
+
+            const log: string[] = [];
+            client.$(client.state).items.onAdd((i) => log.push(`+${i.id}`), false);
+            client.$(client.state).items.onRemove((i) => log.push(`-${i.id}`));
+
+            state.items.unshift(item(4));
+            encodeMultiple(encoder, state, [client]);
+            assert.deepStrictEqual(log.splice(0), ["+4"]);
+
+            move(state.items, 3, 0);
+            encodeMultiple(encoder, state, [client]);
+            assert.deepStrictEqual(log.splice(0), []);
+
+            state.items.splice(1, 1, item(5));
+            encodeMultiple(encoder, state, [client]);
+            assert.deepStrictEqual(log.splice(0).sort(), ["+5", "-4"]);
+        });
+
+        it("push() / pop() / shift() send no indexes", () => {
+            const state = new TaggedState();
+            const encoder = getEncoder(state);
+            state.items.push(item(1), item(2), item(3));
+            const client = createClientWithView(state);
+            client.view.add(state, TAG);
+            encodeMultiple(encoder, state, [client]);
+
+            const arrayRefId = state.items[$refId];
+            const opsAfter = (mutate: () => void) => {
+                mutate();
+                const [patch] = encodeMultiple(encoder, state, [client]);
+                return Array.from(patch);
+            };
+
+            const [first, , last] = state.items.map((i) => i[$refId]);
+            assert.deepStrictEqual(opsAfter(() => state.items.shift()), [255, arrayRefId, OPERATION.DELETE_BY_REFID, first]);
+            assert.deepStrictEqual(opsAfter(() => state.items.pop()), [255, arrayRefId, OPERATION.DELETE_BY_REFID, last]);
+
+            const added = item(4);
+            const patch = opsAfter(() => state.items.push(added));
+            assert.deepStrictEqual(patch.slice(0, 6), [255, arrayRefId, OPERATION.ADD_BY_REFID, added[$refId], added[$refId], 255]);
         });
     });
 

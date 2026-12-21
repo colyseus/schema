@@ -13,7 +13,7 @@ import { Root } from "./Root.js";
 import { ARRAY_SNAPSHOT, type StateView } from "./StateView.js";
 import type { ChangeTree, ChangeTreeList, ChangeTreeNode } from "./ChangeTree.js";
 import { PENDING_SHIPPED_BY_FULL_SYNC } from "./ChangeTree.js";
-import type { EncodeOperation } from "./EncodeOperation.js";
+import { encodeArrayInOrder, needsArrayOrder, type EncodeOperation } from "./EncodeOperation.js";
 import type { EncodeDescriptor } from "./EncodeDescriptor.js";
 import { forEachLiveWithCtx as _forEachLiveWithCtx } from "./changeTree/liveIteration.js";
 import { forEachChildWithCtx as _forEachChildWithCtx } from "./changeTree/treeAttachment.js";
@@ -418,6 +418,12 @@ export class Encoder<T extends Schema = any> {
             // the first emission, always emit the switch.
             ctx.shouldEmitSwitch = (hasView || it.offset > initialOffset || !ctx.isRootTree);
 
+            if (hasView && changeTree.isArray && changeTree.isFiltered && needsArrayOrder(changeTree, view)) {
+                ensureStructSwitch(ctx);
+                encodeArrayInOrder(this, buffer, changeTree, it, view);
+                continue;
+            }
+
             recorder.forEachWithCtx(ctx, encodeChangeCb);
         }
 
@@ -654,12 +660,6 @@ export class Encoder<T extends Schema = any> {
             }
         }
 
-        //
-        // TODO: only clear view changes after all views are encoded
-        // (to allow re-using StateView's for multiple clients)
-        //
-        view.changes.clear();
-
         // Per-tick view-scoped pass: walks the same `changes` queue as the
         // shared pass, but `encodeChangeCb` emits only filtered fields.
         // encode() may reallocate the buffer on overflow — keep its return,
@@ -668,6 +668,12 @@ export class Encoder<T extends Schema = any> {
         // resize must not clobber the view.changes already written at
         // [viewOffset, it.offset).
         bytes = this.encode(it, view, bytes);
+
+        //
+        // TODO: only clear view changes after all views are encoded
+        // (to allow re-using StateView's for multiple clients)
+        //
+        view.changes.clear();
 
         return concatBytes(
             bytes.subarray(0, sharedOffset),
