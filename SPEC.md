@@ -24,6 +24,7 @@ There are two main types of encoding: the "encode all" and the "encode changes".
     - When using `StateView`:
         - On array of primitive types: Not possible to filter particular items. Either all items are encoded, or none.
         - On array of `Schema` instances: Instead of encoding the `index`, the `refId` is encoded instead.
+          If that would leave the client's items out of order (e.g. after `unshift()`), a `REPLACE` with the `index` + `refId` of each item visible to the view follows.
 
 #### Encoding for a View
 
