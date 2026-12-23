@@ -244,15 +244,17 @@ export class Root {
             changeTree.needsRestage = true;
 
             changeTree.forEachChild((child, _) => {
-                if (child.removeParent(changeTree.ref)) {
-                    // orphaned, or still counted under this root: release this edge
-                    if (child.parentRef === undefined || child.refCount > 0) {
-                        this.remove(child);
+                // the parent chain links a parent once, however many slots hold
+                // the child: release every slot, not only the one that unlinks
+                child.removeParent(changeTree.ref);
 
-                    } else {
-                        // re-assigning a child of the same root, move it next to parent
-                        this.moveNextToParent(child);
-                    }
+                // orphaned, or still counted under this root: release this edge
+                if (child.parentRef === undefined || child.refCount > 0) {
+                    this.remove(child);
+
+                } else {
+                    // re-assigning a child of the same root, move it next to parent
+                    this.moveNextToParent(child);
                 }
             });
 
