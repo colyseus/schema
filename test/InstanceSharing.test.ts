@@ -1177,6 +1177,70 @@ describe("Instance sharing", () => {
 
             assertDeepStrictEqualEncodeAll(state);
         });
+
+        describe("container holding the same child twice is dropped while the child is shared elsewhere", () => {
+            class Pair extends Schema {
+                @type(Point) left: Point;
+                @type(Point) right: Point;
+            }
+            class State extends Schema {
+                @type(Point) ref: Point;
+                @type([Point]) arr = new ArraySchema<Point>();
+                @type({ map: Point }) map = new MapSchema<Point>();
+                @type({ collection: Point }) collection = new CollectionSchema<Point>();
+                @type(Pair) pair: Pair;
+            }
+
+            const containers: { [name: string]: { fill: (state: State, p: Point) => void, drop: (state: State) => void } } = {
+                ArraySchema: {
+                    fill: (state, p) => state.arr.push(p, p),
+                    drop: (state) => state.arr = new ArraySchema<Point>(),
+                },
+                MapSchema: {
+                    fill: (state, p) => state.map.set("a", p).set("b", p),
+                    drop: (state) => state.map = new MapSchema<Point>(),
+                },
+                CollectionSchema: {
+                    fill: (state, p) => { state.collection.add(p); state.collection.add(p); },
+                    drop: (state) => state.collection = new CollectionSchema<Point>(),
+                },
+                Schema: {
+                    fill: (state, p) => state.pair = new Pair().assign({ left: p, right: p }),
+                    drop: (state) => state.pair = undefined,
+                },
+            };
+
+            for (const name in containers) {
+                it(name, () => {
+                    const state = new State();
+                    const decoded = createInstanceFromReflection(state);
+
+                    const shared = new Point(1, 2);
+                    state.ref = shared;
+                    containers[name].fill(state, shared);
+                    decoded.decode(state.encode());
+                    assertNoLeak(state, decoded);
+
+                    containers[name].drop(state);
+                    decoded.decode(state.encode());
+                    assertNoLeak(state, decoded);
+
+                    // last reference gone: the client forgets the instance
+                    state.ref = undefined;
+                    decoded.decode(state.encode());
+                    assertNoLeak(state, decoded);
+
+                    // so it must be sent whole again
+                    state.ref = shared;
+                    decoded.decode(state.encode());
+                    assertNoLeak(state, decoded);
+                    assert.deepStrictEqual(decoded.ref.toJSON(), { x: 1, y: 2 });
+
+                    assertDeepStrictEqualEncodeAll(state);
+                });
+            }
+        });
+
         describe("collections changed while detached", () => {
             class Holder extends Schema {
                 @type({ map: "number" }) tags = new MapSchema<number>();
